@@ -208,8 +208,11 @@ async def upload_surround(request: Request) -> JSONResponse:
 
     stitched_name = f"surround_4cam_{uid}.mp4"
     stitched_path = UPLOADS_DIR / stitched_name
-    stitch_four_cameras_to_mp4(
-        saved["front"],  # type: ignore[arg-type]
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(
+        None,
+        stitch_four_cameras_to_mp4,
+        saved["front"],
         saved["rear"],
         saved["left_orvm"],
         saved["right_orvm"],

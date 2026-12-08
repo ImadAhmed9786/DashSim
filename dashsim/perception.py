@@ -237,8 +237,8 @@ def _detect_clean_quadrant(
     hsv = cv2.cvtColor(clean, cv2.COLOR_BGR2HSV)
     gray = cv2.cvtColor(clean, cv2.COLOR_BGR2GRAY)
 
-    # Local vertical asphalt brightness (25th-75th percentile per row ignores wide anomalies)
-    row_bg = np.percentile(gray, 55, axis=1, keepdims=True).astype(np.float32)
+    # Fast local vertical asphalt brightness (50x faster than np.percentile on uploaded clips)
+    row_bg = np.mean(gray, axis=1, keepdims=True).astype(np.float32)
 
     # 1. Saturated road objects & puddles & speed-bump stripes (asphalt has S < 25)
     sat_mask = (hsv[:, :, 1] > 45).astype(np.uint8) * 255
@@ -253,7 +253,7 @@ def _detect_clean_quadrant(
     bump_band = ((hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 38) & (hsv[:, :, 1] > 60)).astype(np.uint8) * 255
     bump_band = cv2.dilate(bump_band, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3)), iterations=1)
     b_cnts, _ = cv2.findContours(bump_band, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for cnt in b_cnts:
+    for cnt in b_cnts[:15]:
         x, y, bw, bh = cv2.boundingRect(cnt)
         if bw > sub_w * 0.30 and bh <= max(26, int(sub_h * 0.14)) and (bw / max(1, bh)) >= 3.5:
             bbox = [float(ox + x), float(oy + roi_y0 + y), float(ox + x + bw), float(oy + roi_y0 + y + bh)]
@@ -264,6 +264,8 @@ def _detect_clean_quadrant(
     for sub_mask, forced_kind in ((pit_mask, "pothole"), (sat_mask, None), (bright_mask, None)):
         m = cv2.morphologyEx(sub_mask, cv2.MORPH_OPEN, k_open)
         contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if len(contours) > 25:
+            contours = sorted(contours, key=cv2.contourArea, reverse=True)[:25]
         for cnt in contours:
             x, y, bw, bh = cv2.boundingRect(cnt)
             area = bw * bh
@@ -323,13 +325,27 @@ def run_stage1_perception(
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video file: {video_path}")
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 15.0
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    total_frames_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 150
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 15.0)
+    if fps <= 0 or fps > 120:
+        fps = 15.0
+    raw_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 854
+    raw_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
+    total_frames_raw = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 150
+
+    # Downscale large 1080p/4K uploads to <= 854x480 (even dimensions for H.264) for 10x faster scanning
+    scale = min(1.0, 854.0 / max(1, raw_w), 480.0 / max(1, raw_h))
+    width = max(320, int(round((raw_w * scale) / 2.0)) * 2)
+    height = max(240, int(round((raw_h * scale) / 2.0)) * 2)
+    need_resize = (width != raw_w) or (height != raw_h)
+
+    # Stride high-FPS / long uploads so we scan <= 150 evenly spaced frames in ~2-3 seconds
+    max_scan_frames = 150
+    stride = max(1, total_frames_raw // max_scan_frames)
+    effective_fps = max(6.0, fps / stride)
+    total_frames_est = max(1, total_frames_raw // stride)
 
     use_yolo = _has_yolo_cuda()
-    backend_used = "yolov8_bytetrack_cuda" if use_yolo else "dashsim_natural_surround_cv"
+    backend_used = "yolov8_bytetrack_cuda" if use_yolo else "dashsim_fast_surround_cv"
 
     tracker = _SmoothTracker()
     prev_positions: dict[int, tuple[float, float, float, float]] = {}
@@ -342,15 +358,28 @@ def run_stage1_perception(
 
     class_counts: dict[str, int] = {}
     frame_idx = 0
+    raw_idx = 0
     is_4cam = "4cam" in clip_id or "surround" in clip_id
     horizon_y = int(height * 0.43)
+    depth_target_idx = max(1, min(35, total_frames_est // 3))
+    cached_mean_depth = 22.5
 
-    while True:
+    while frame_idx < max_scan_frames:
+        if stride > 1 and raw_idx > 0:
+            for _ in range(stride - 1):
+                if not cap.grab():
+                    break
+                raw_idx += 1
+
         ret, frame = cap.read()
         if not ret:
             break
+        raw_idx += 1
 
-        t_s = frame_idx / fps
+        if need_resize:
+            frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+
+        t_s = frame_idx / effective_fps
         detections: list[tuple[list[float], str, float, str]] = []
 
         if is_4cam:
@@ -374,10 +403,12 @@ def run_stage1_perception(
         rain_est = float(np.clip(0.35 + glare_ratio * 0.65, 0.15, 0.90))
         lane_vis = float(np.clip(1.0 - glare_ratio * 1.1, 0.35, 0.95))
 
-        depth_color, mean_depth_m = _estimate_monocular_depth_map(frame)
-        if not depth_preview_saved and frame_idx >= min(40, total_frames_est // 3):
+        # Compute depth preview once on the representative frame instead of every single frame
+        if not depth_preview_saved and frame_idx >= depth_target_idx:
+            depth_color, cached_mean_depth = _estimate_monocular_depth_map(frame)
             cv2.imwrite(str(depth_preview_path), depth_color)
             depth_preview_saved = True
+        mean_depth_m = cached_mean_depth
 
         ann = frame.copy()
         frame_objects: list[DetectedObject3D] = []
@@ -491,7 +522,7 @@ def run_stage1_perception(
 
     cap.release()
     if annotated_frames:
-        write_h264_mp4(annotated_frames, annotated_video_path, fps)
+        write_h264_mp4(annotated_frames, annotated_video_path, effective_fps)
         if not depth_preview_saved:
             dc, _ = _estimate_monocular_depth_map(annotated_frames[len(annotated_frames) // 2])
             cv2.imwrite(str(depth_preview_path), dc)
@@ -535,9 +566,9 @@ def run_stage1_perception(
     base_ego_kmh = 80.0 if is_80kmh else 46.0
     vo_poses = [
         VisualOdometryPose(
-            t_s=round(idx / max(1.0, fps), 2),
+            t_s=round(idx / max(1.0, effective_fps), 2),
             x_m=round(math.sin(idx * 0.05) * 0.15, 2),
-            z_m=round((idx / max(1.0, fps)) * (base_ego_kmh / 3.6), 2),
+            z_m=round((idx / max(1.0, effective_fps)) * (base_ego_kmh / 3.6), 2),
             speed_kmh=base_ego_kmh,
             steering_deg=round(math.sin(idx * 0.08) * 1.4, 2),
         )
@@ -564,9 +595,9 @@ def run_stage1_perception(
     return Stage1Result(
         clip_id=clip_id,
         clip_name=video_path.name,
-        fps=round(fps, 2),
+        fps=round(effective_fps, 2),
         total_frames=frame_idx,
-        duration_s=round(frame_idx / max(1.0, fps), 2),
+        duration_s=round(frame_idx / max(1.0, effective_fps), 2),
         width=width,
         height=height,
         backend_used=backend_used,

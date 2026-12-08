@@ -331,6 +331,7 @@ def run_stage4_stress_test(
 
     # Record full telemetry for first 25 variations and all collisions/near-misses (capped cleanly)
     recorded_count = 0
+    xosc_exported = 0
 
     for idx, var in enumerate(stage3.variations):
         if carla_connected:
@@ -346,13 +347,14 @@ def run_stage4_stress_test(
         if res.key_frame_telemetry:
             recorded_count += 1
 
-        # Export OpenSCENARIO (.xosc) for top 12 failures / near-misses
-        if res.outcome in ("COLLISION", "NEAR_MISS", "FALSE_POSITIVE_AEB") and idx < 60:
+        # Export OpenSCENARIO (.xosc) for top 15 critical failures / near-misses
+        if res.outcome in ("COLLISION", "NEAR_MISS", "FALSE_POSITIVE_AEB") and xosc_exported < 15:
             xosc_name = f"{stage3.batch_id}_var_{var.variation_id:04d}.xosc"
             xosc_path = artifacts_dir / xosc_name
             export_openscenario(var, Path(stage2.opendrive_path).name, xosc_path, ego_speed_kmh=ego_speed_kmh)
             res.openscenario_file = str(xosc_path)
             res.openscenario_url = f"/artifacts/{xosc_name}"
+            xosc_exported += 1
 
         outcomes.append(res)
         if progress_cb and (idx + 1) % 25 == 0:

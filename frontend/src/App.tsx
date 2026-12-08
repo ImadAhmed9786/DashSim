@@ -100,13 +100,20 @@ export function App() {
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const fd = new FormData();
-    fd.append("file", file);
-    const res = await fetch("/api/upload", { method: "POST", body: fd });
-    if (res.ok) {
-      const data = await res.json();
-      setUploadedClipPath(data.path);
-      setUploadedFileName(file.name);
+    setUploadedFileName("Uploading...");
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/api/upload", { method: "POST", body: fd });
+      if (res.ok) {
+        const data = await res.json();
+        setUploadedClipPath(data.path);
+        setUploadedFileName(file.name);
+      } else {
+        setUploadedFileName("Upload failed — try MP4/MOV");
+      }
+    } catch {
+      setUploadedFileName("Upload failed — network error");
     }
   };
 

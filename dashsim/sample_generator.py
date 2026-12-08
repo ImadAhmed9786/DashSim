@@ -296,10 +296,23 @@ def stitch_four_cameras_to_mp4(
         "LEFT ORVM": cv2.VideoCapture(str(left_orvm_path)) if left_orvm_path else None,
         "RIGHT ORVM": cv2.VideoCapture(str(right_orvm_path)) if right_orvm_path else None,
     }
-    fps = caps["FRONT CAM"].get(cv2.CAP_PROP_FPS) or 15.0
+    fps = float(caps["FRONT CAM"].get(cv2.CAP_PROP_FPS) or 15.0)
+    if fps <= 0 or fps > 120:
+        fps = 15.0
+    total_front = int(caps["FRONT CAM"].get(cv2.CAP_PROP_FRAME_COUNT) or 150)
+    max_frames = 140
+    stride = max(1, total_front // max_frames)
+    eff_fps = max(8.0, fps / stride)
+
     qw, qh = 427, 240
     frames: list[np.ndarray] = []
-    for _ in range(240):
+    for f_i in range(max_frames):
+        if stride > 1 and f_i > 0:
+            for c in caps.values():
+                if c is not None:
+                    for _ in range(stride - 1):
+                        c.grab()
+
         ret_f, f_img = caps["FRONT CAM"].read()
         if not ret_f:
             break
@@ -313,7 +326,7 @@ def stitch_four_cameras_to_mp4(
             else:
                 img = np.zeros((qh, qw, 3), dtype=np.uint8)
                 cv2.putText(img, f"{name} (NO FEED)", (110, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (148, 163, 184), 1)
-            q = cv2.resize(img, (qw, qh))
+            q = cv2.resize(img, (qw, qh), interpolation=cv2.INTER_AREA)
             cv2.rectangle(q, (0, 0), (qw, 22), (10, 14, 22), -1)
             cv2.putText(q, name, (8, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (56, 189, 248), 1, cv2.LINE_AA)
             quads[name] = q
@@ -323,7 +336,7 @@ def stitch_four_cameras_to_mp4(
     for c in caps.values():
         if c is not None:
             c.release()
-    return write_h264_mp4(frames, out_path, fps)
+    return write_h264_mp4(frames, out_path, eff_fps)
 
 
 def generate_indian_dashcam_clip(preset_id: str, out_path: Path) -> tuple[Path, ClipPreset]:
