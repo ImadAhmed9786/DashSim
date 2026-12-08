@@ -1,0 +1,78 @@
+# DashSim Hardware & Simulation Target Profile
+# Optimized for NVIDIA GeForce RTX 4050 Laptop GPU (6 GB VRAM) + CARLA 0.9.15
+
+hardware:
+  gpu_name: "NVIDIA GeForce RTX 4050 Laptop GPU"
+  vram_mb: 6141
+  precision: "fp16"
+  max_batch_size: 4
+
+stage1_perception:
+  detector: "yolov8s-indian-adas.pt"
+  tracker: "bytetrack"
+  depth_model: "depth-anything/Depth-Anything-V2-Small-hf"
+  classes:
+    - auto_rickshaw
+    - two_wheeler
+    - car
+    - truck
+    - bus
+    - pedestrian
+    - cow_stray
+    - speed_breaker_unmarked
+    - pothole
+  target_fps: 30
+  input_resolution: [1280, 720]
+
+stage2_reconstruction:
+  backend: "3dgs_splatfacto"
+  max_gaussians_rtx4050: 250000
+  sh_degree: 2
+  opendrive_version: "1.6"
+  indian_noise_presets:
+    faded_lane_markings: 0.72
+    wet_asphalt_reflectivity: 0.85
+    highbeam_glare_bloom: 0.68
+    roadside_clutter_density: 0.60
+
+stage3_adversarial_marl:
+  framework: "stable_baselines3_ppo"
+  physics_constraints:
+    max_lateral_accel_mps2: 5.5
+    max_longitudinal_decel_mps2: 7.8
+    min_turning_radius_auto_m: 2.88
+  default_variations: 500
+  adversarial_behaviors:
+    - auto_three_lane_cut_in
+    - scooter_blind_spot_weave
+    - pedestrian_bus_occlusion
+    - stray_animal_crossing
+    - unmarked_speed_breaker_approach
+
+stage4_carla:
+  host: "127.0.0.1"
+  port: 2000
+  timeout_s: 10.0
+  carla_version: "0.9.15"
+  quality_level: "Low" # Recommended for RTX 4050 6 GB at 1080p
+  resolution: [1920, 1080]
+  fixed_delta_seconds: 0.05
+  sensors:
+    rgb_camera:
+      width: 1280
+      height: 720
+      fov: 90
+    radar:
+      horizontal_fov: 35
+      vertical_fov: 15
+      range_m: 100
+    lidar:
+      channels: 32
+      points_per_second: 120000
+      range_m: 80
+  adas_sut:
+    name: "DashSim-AEB-v2 (OpenPilot-Compatible)"
+    ttc_warning_s: 2.2
+    ttc_aeb_trigger_s: 1.35
+    max_aeb_decel_mps2: 8.5
+    wet_friction_mu: 0.48
