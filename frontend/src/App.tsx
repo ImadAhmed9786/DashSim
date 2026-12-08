@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { CarlaReplayCanvas } from "./components/CarlaReplayCanvas";
 import { GaussianSplatViewer } from "./components/GaussianSplatViewer";
+import { Simulator3DWorld } from "./components/Simulator3DWorld";
 import type { ClipPreset, HardwareStatus, PipelineJob, VariationTestOutcome } from "./types";
 
 export function App() {
@@ -88,7 +89,7 @@ export function App() {
         if (data.status === "completed" || data.status === "failed") {
           window.clearInterval(timer);
           setRunning(false);
-          if (data.stage4) setActiveStage(4);
+          if (data.stage2) setActiveStage(2);
         }
       } catch {
         // retry
@@ -468,10 +469,10 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
           {/* 4-Stage Stepper */}
           <div className="stage-stepper">
             {[
-              { id: 1 as const, title: "Stage 1: Perception", sub: "YOLOv8 + ByteTrack + Depth", icon: Eye, ready: !!job?.stage1 },
-              { id: 2 as const, title: "Stage 2: 3D Real-to-Sim", sub: "3DGS + ASAM OpenDRIVE", icon: Box, ready: !!job?.stage2 },
-              { id: 3 as const, title: "Stage 3: Chaos MARL", sub: "Indian Adversarial Brain", icon: Sparkles, ready: !!job?.stage3 },
-              { id: 4 as const, title: "Stage 4: Safety Report", sub: "CARLA 0.9.15 & OpenSCENARIO", icon: ShieldAlert, ready: !!job?.stage4 },
+              { id: 1 as const, title: "1. Car Cameras & Detection", sub: "Front, Rear, L/R ORVMs (No Dust Noise)", icon: Eye, ready: !!job?.stage1 },
+              { id: 2 as const, title: "2. 3D Simulator & Apply ADAS", sub: "Potholes, Puddles, Bumps, Toys & Rocks", icon: Box, ready: !!job?.stage2 },
+              { id: 3 as const, title: "3. Chaos Stress Multiplier", sub: "500 What-If Variations", icon: Sparkles, ready: !!job?.stage3 },
+              { id: 4 as const, title: "4. Safety & Patch Report", sub: "CARLA 0.9.15 & OEM Comparison", icon: ShieldAlert, ready: !!job?.stage4 },
             ].map((st) => {
               const Icon = st.icon;
               return (
@@ -645,61 +646,74 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
             </div>
           )}
 
-          {/* STAGE 2 VIEW */}
+          {/* STAGE 2 VIEW: Interactive 3D Simulator + Apply ADAS + Engineering Exports */}
           {activeStage === 2 && job?.stage2 && (
-            <div className="grid-2">
-              <div className="card">
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div className="card" style={{ borderColor: "rgba(52, 211, 153, 0.45)" }}>
                 <div className="card-title">
-                  <span>3D Gaussian Splatting Reconstruction ({job.stage2.gaussian_count_full.toLocaleString()} Splats)</span>
-                  <span className="pill ok">VRAM: {job.stage2.vram_budget_mb} MB / 6141 MB</span>
+                  <span>Interactive 3D Simulator Built From Your 4 Car Cameras — Toggle & Apply ADAS</span>
+                  <span className="pill ok">Live 3D World</span>
                 </div>
-                <GaussianSplatViewer
-                  splats={job.stage2.splats_preview}
-                  noiseProfile={job.stage2.indian_noise_profile}
+                <Simulator3DWorld
+                  worldObjects={job.stage2.world_objects || []}
+                  baseSpeedKmh={egoSpeedKmh}
                 />
               </div>
 
-              <div className="card">
-                <div className="card-title">
-                  <span>ASAM OpenDRIVE (.xodr) & 3D Road Surface Mesh (.obj)</span>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    {job.stage2.road_mesh_obj_url && (
-                      <a className="btn" href={job.stage2.road_mesh_obj_url} download style={{ padding: "5px 10px", fontSize: 12 }}>
-                        <Download size={13} /> Road Mesh .obj
+              <div className="grid-2">
+                <div className="card">
+                  <div className="card-title">
+                    <span>3D Gaussian Splatting Scene ({job.stage2.gaussian_count_full.toLocaleString()} Splats)</span>
+                    <span className="pill ok">VRAM: {job.stage2.vram_budget_mb} MB / 6141 MB</span>
+                  </div>
+                  <GaussianSplatViewer
+                    splats={job.stage2.splats_preview}
+                    noiseProfile={job.stage2.indian_noise_profile}
+                  />
+                </div>
+
+                <div className="card">
+                  <div className="card-title">
+                    <span>ASAM OpenDRIVE (.xodr) & 3D Road Surface Mesh (.obj)</span>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      {job.stage2.road_mesh_obj_url && (
+                        <a className="btn" href={job.stage2.road_mesh_obj_url} download style={{ padding: "5px 10px", fontSize: 12 }}>
+                          <Download size={13} /> Road Mesh .obj
+                        </a>
+                      )}
+                      <a className="btn btn-primary" href={job.stage2.opendrive_url} download style={{ padding: "5px 10px", fontSize: 12 }}>
+                        <Download size={13} /> OpenDRIVE .xodr
                       </a>
-                    )}
-                    <a className="btn btn-primary" href={job.stage2.opendrive_url} download style={{ padding: "5px 10px", fontSize: 12 }}>
-                      <Download size={13} /> OpenDRIVE .xodr
-                    </a>
-                  </div>
-                </div>
-                <div className="muted" style={{ marginBottom: 10 }}>
-                  Left-Hand Traffic (LHT) | {job.stage2.lane_count} lanes/dir ({job.stage2.lane_width_m}m width) |{" "}
-                  {job.stage2.road_length_m}m reconstructed arterial + physical suspension pothole/bump mesh
-                </div>
-                {job.stage2.elevation_profile && job.stage2.elevation_profile.length > 0 && (
-                  <div style={{ marginBottom: 12, background: "#050811", border: "1px solid var(--border)", borderRadius: 10, padding: 10 }}>
-                    <div className="muted" style={{ marginBottom: 6 }}>
-                      Reconstructed Longitudinal Road Elevation Profile (Speed Breaker + Pothole Depth in cm)
                     </div>
-                    <svg viewBox="0 0 600 90" style={{ width: "100%", height: 85 }}>
-                      <line x1="0" y1="45" x2="600" y2="45" stroke="#334155" strokeDasharray="4 4" />
-                      <polyline
-                        fill="none"
-                        stroke="#38bdf8"
-                        strokeWidth="2.5"
-                        points={job.stage2.elevation_profile
-                          .map((pt, idx) => {
-                            const x = (idx / Math.max(1, job.stage2!.elevation_profile!.length - 1)) * 600;
-                            const y = 45 - pt.elevation_cm * 1.9;
-                            return `${x.toFixed(1)},${y.toFixed(1)}`;
-                          })
-                          .join(" ")}
-                      />
-                    </svg>
                   </div>
-                )}
-                <div className="code-block" style={{ maxHeight: 215 }}>{job.stage2.opendrive_xml_preview}</div>
+                  <div className="muted" style={{ marginBottom: 10 }}>
+                    Left-Hand Traffic (LHT) | {job.stage2.lane_count} lanes/dir ({job.stage2.lane_width_m}m width) |{" "}
+                    {job.stage2.road_length_m}m reconstructed arterial + physical suspension pothole/bump mesh
+                  </div>
+                  {job.stage2.elevation_profile && job.stage2.elevation_profile.length > 0 && (
+                    <div style={{ marginBottom: 12, background: "#050811", border: "1px solid var(--border)", borderRadius: 10, padding: 10 }}>
+                      <div className="muted" style={{ marginBottom: 6 }}>
+                        Reconstructed Longitudinal Road Elevation Profile (Speed Breaker + Pothole Depth in cm)
+                      </div>
+                      <svg viewBox="0 0 600 90" style={{ width: "100%", height: 85 }}>
+                        <line x1="0" y1="45" x2="600" y2="45" stroke="#334155" strokeDasharray="4 4" />
+                        <polyline
+                          fill="none"
+                          stroke="#38bdf8"
+                          strokeWidth="2.5"
+                          points={job.stage2.elevation_profile
+                            .map((pt, idx) => {
+                              const x = (idx / Math.max(1, job.stage2!.elevation_profile!.length - 1)) * 600;
+                              const y = 45 - pt.elevation_cm * 1.9;
+                              return `${x.toFixed(1)},${y.toFixed(1)}`;
+                            })
+                            .join(" ")}
+                        />
+                      </svg>
+                    </div>
+                  )}
+                  <div className="code-block" style={{ maxHeight: 215 }}>{job.stage2.opendrive_xml_preview}</div>
+                </div>
               </div>
             </div>
           )}

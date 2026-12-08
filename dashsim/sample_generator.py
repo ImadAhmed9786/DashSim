@@ -1,4 +1,4 @@
-"""Generates realistic synthetic Indian dashcam clips for instant pipeline execution."""
+"""Generates clean, realistic 4-camera Indian car footage (Front, Rear, Left ORVM, Right ORVM)."""
 
 from __future__ import annotations
 
@@ -24,50 +24,39 @@ class ClipPreset:
 PRESETS: dict[str, ClipPreset] = {
     "surround_4cam_pothole_bump": ClipPreset(
         preset_id="surround_4cam_pothole_bump",
-        title="4-Camera Rig (Front + Rear + L/R ORVMs) — Potholes & Speed Bumps",
-        location="Bengaluru ORR (Front, Rear, Left ORVM, Right ORVM)",
+        title="4-Camera Car Rig (Front + Rear + L/R ORVMs) — Potholes, Puddles, Bumps, Toys & Rocks",
+        location="Bengaluru Urban Corridor (Front, Rear, Left ORVM, Right ORVM)",
         duration_s=10.0,
         fps=15.0,
-        weather="Monsoon Dusk + Deep Pothole + Instant Speed Bump + Blind-Spot Scooter",
+        weather="Post-Rain Wet Road + Potholes + Puddles + Speed Bumps + Small Objects",
         description=(
-            "Synced 4-camera car rig (Front, Rear, Left ORVM, Right ORVM) capturing an unmarked "
-            "speed bump, deep pothole, auto-rickshaw cut-in, and ORVM blind-spot scooter."
+            "Synced 4-camera car footage (Front, Rear, Left ORVM, Right ORVM) containing potholes, "
+            "water puddles, an instant unmarked speed bump, small fallen toys/rocks missed by OEM ADAS, "
+            "and surrounding Indian traffic."
         ),
     ),
     "bengaluru_orr_rain": ClipPreset(
         preset_id="bengaluru_orr_rain",
-        title="Bengaluru Outer Ring Road — Rainy Evening Cut-In",
+        title="Bengaluru Outer Ring Road — Rainy Evening Cut-In & Puddles",
         location="Outer Ring Road, Bellandur, Bengaluru",
-        duration_s=15.0,
-        fps=15.0,
-        weather="Monsoon Rain + Wet Asphalt Glare + Dim Streetlights",
-        description=(
-            "15-second rainy evening dashcam clip where an auto-rickshaw cuts sharply "
-            "across lanes in front of the ego car while a scooter weaves into the left blind spot."
-        ),
-    ),
-    "highway_night_chaos": ClipPreset(
-        preset_id="highway_night_chaos",
-        title="NH-44 Night Glare — Unmarked Speed Breaker & Stray Hazard",
-        location="NH-44 Outskirts, Tumakuru Corridor",
         duration_s=12.0,
         fps=15.0,
-        weather="Night + High-Beam Glare + Faded Lane Markings",
+        weather="Wet Asphalt + Puddles + Auto-Rickshaw Cut-In",
         description=(
-            "High-beam oncoming truck glare hides an unmarked speed breaker, parked bus "
-            "pedestrian occlusion, and a stray cow near the shoulder."
+            "Rainy evening dashcam clip where an auto-rickshaw cuts across lanes over puddles "
+            "while a scooter weaves into the left blind spot."
         ),
     ),
     "bengaluru_80kmh_pothole_cow": ClipPreset(
         preset_id="bengaluru_80kmh_pothole_cow",
-        title="80 km/h Peripheral Ring Rd — Pothole, Speed Breaker & Cow",
-        location="Bengaluru NICE / Peripheral Corridor (360° Nexon EV Rig)",
+        title="80 km/h Peripheral Ring Rd — Pothole, Speed Bump & Cow",
+        location="Bengaluru NICE Corridor",
         duration_s=10.0,
         fps=15.0,
-        weather="Rainy Dusk + Deep Pothole + Unmarked Bump + Crossing Cow",
+        weather="Dusk + Deep Pothole + Instant Speed Bump + Crossing Cow",
         description=(
-            "10-second 80 km/h clip where a deep pothole follows an unmarked speed breaker "
-            "while a stray cow steps into the carriageway from the left."
+            "High-speed clip where a deep pothole follows an instant speed bump while a stray cow "
+            "steps into the lane."
         ),
     ),
 }
@@ -81,8 +70,8 @@ def write_h264_mp4(frames_bgr: list[np.ndarray], out_path: Path, fps: float) -> 
     h, w = frames_bgr[0].shape[:2]
 
     try:
-        import imageio_ffmpeg
         import subprocess
+        import imageio_ffmpeg
 
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         cmd = [
@@ -122,7 +111,6 @@ def write_h264_mp4(frames_bgr: list[np.ndarray], out_path: Path, fps: float) -> 
     except Exception:
         pass
 
-    # Fallback to OpenCV mp4v
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(out_path), fourcc, fps, (w, h))
     for frame in frames_bgr:
@@ -132,17 +120,113 @@ def write_h264_mp4(frames_bgr: list[np.ndarray], out_path: Path, fps: float) -> 
 
 
 def _project_road_point(x_m: float, z_m: float, w: int, h: int) -> tuple[int, int, float]:
-    """Simple pinhole projection from road coordinates (x right, z forward, camera h=1.4m)."""
-    z_clamped = max(2.0, z_m)
+    z_clamped = max(2.2, z_m)
     fx = w * 0.78
     fy = h * 0.92
     cx = w * 0.5
-    cy = h * 0.44
+    cy = h * 0.43
     cam_h = 1.42
     px = int(cx + (x_m / z_clamped) * fx)
     py = int(cy + (cam_h / z_clamped) * fy)
     scale = fx / z_clamped
     return px, py, scale
+
+
+def _render_road_canvas(w: int, h: int, t: float, label: str) -> np.ndarray:
+    """Renders a clean, noise-free Indian asphalt road backdrop for a camera view."""
+    frame = np.zeros((h, w, 3), dtype=np.uint8)
+    horizon_y = int(h * 0.43)
+
+    # Smooth twilight sky
+    for y in range(horizon_y):
+        alpha = y / max(1, horizon_y)
+        frame[y, :] = [int(26 + 28 * alpha), int(28 + 30 * alpha), int(38 + 30 * alpha)]
+
+    # Smooth uniform asphalt road (no artificial static grain)
+    for y in range(horizon_y, h):
+        alpha = (y - horizon_y) / max(1, h - horizon_y)
+        frame[y, :] = [int(48 - 10 * alpha), int(50 - 10 * alpha), int(54 - 10 * alpha)]
+
+    # Subtle roadside curb border
+    p_l1, p_l2 = _project_road_point(-5.2, 3.0, w, h), _project_road_point(-5.2, 60.0, w, h)
+    p_r1, p_r2 = _project_road_point(5.2, 3.0, w, h), _project_road_point(5.2, 60.0, w, h)
+    cv2.line(frame, (p_l1[0], p_l1[1]), (p_l2[0], p_l2[1]), (72, 76, 82), 2)
+    cv2.line(frame, (p_r1[0], p_r1[1]), (p_r2[0], p_r2[1]), (72, 76, 82), 2)
+
+    # Dashed lane dividers
+    for dash in range(7):
+        z1 = 4.0 + ((dash * 9.0 - (t * 9.0)) % 60.0)
+        z2 = z1 + 2.5
+        for lx in (-1.75, 1.75):
+            x1, y1, _ = _project_road_point(lx, z1, w, h)
+            x2, y2, _ = _project_road_point(lx, z2, w, h)
+            if horizon_y < y1 < h and horizon_y < y2 < h:
+                cv2.line(frame, (x1, y1), (x2, y2), (165, 170, 178), max(1, (y1 - horizon_y) // 35))
+
+    cv2.rectangle(frame, (0, 0), (w, 22), (10, 15, 24), -1)
+    cv2.putText(frame, label, (8, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (56, 189, 248), 1, cv2.LINE_AA)
+    return frame
+
+
+def _draw_road_hazard(
+    canvas: np.ndarray,
+    kind: str,
+    x_m: float,
+    z_m: float,
+    w: int,
+    h: int,
+) -> None:
+    """Draws distinct, physically scaled road anomalies and small missed objects."""
+    if z_m < 2.6 or z_m > 52.0:
+        return
+    px, py, sc = _project_road_point(x_m, z_m, w, h)
+    if py < int(h * 0.45) or py > h - 6:
+        return
+
+    if kind == "pothole":
+        rx = max(12, int(0.85 * sc))
+        ry = max(5, int(0.28 * sc))
+        # Dark recessed pit with cracked rim
+        cv2.ellipse(canvas, (px, py), (rx + 2, ry + 2), 0, 0, 360, (78, 82, 88), 2)
+        cv2.ellipse(canvas, (px, py), (rx, ry), 0, 0, 360, (14, 15, 18), -1)
+
+    elif kind == "puddle":
+        rx = max(16, int(1.25 * sc))
+        ry = max(6, int(0.36 * sc))
+        # Glossy blue-slate water puddle
+        cv2.ellipse(canvas, (px, py), (rx, ry), 0, 0, 360, (135, 102, 48), -1)
+        cv2.ellipse(canvas, (px - rx // 4, py - ry // 5), (max(4, rx // 2), max(2, ry // 3)), 0, 0, 360, (175, 145, 90), -1)
+
+    elif kind == "speed_bump":
+        p1 = _project_road_point(-3.4, z_m, w, h)
+        p2 = _project_road_point(3.4, z_m, w, h)
+        thick = max(4, int(0.25 * sc))
+        # Raised asphalt speed bump with faded yellow stripes
+        cv2.line(canvas, (p1[0], p1[1]), (p2[0], p2[1]), (68, 72, 78), thick + 4)
+        cv2.line(canvas, (p1[0], p1[1] - 1), (p2[0], p2[1] - 1), (65, 185, 235), max(2, thick // 2))
+
+    elif kind == "toy_object":
+        # Bright red/yellow fallen toy on asphalt (small object missed by OEM ADAS)
+        bw = max(9, int(0.42 * sc))
+        bh = max(8, int(0.38 * sc))
+        cv2.rectangle(canvas, (px - bw // 2, py - bh), (px + bw // 2, py), (42, 48, 235), -1)
+        cv2.rectangle(canvas, (px - bw // 4, py - bh - max(2, bh // 3)), (px + bw // 4, py - bh + 2), (45, 210, 250), -1)
+
+    elif kind == "small_rock":
+        # Angular grey-brown rock/brick obstacle on road
+        bw = max(9, int(0.45 * sc))
+        bh = max(7, int(0.32 * sc))
+        pts = np.array(
+            [
+                [px - bw // 2, py],
+                [px - bw // 3, py - bh],
+                [px + bw // 4, py - bh + 1],
+                [px + bw // 2, py],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(canvas, [pts], (125, 138, 155))
+        cv2.polylines(canvas, [pts], True, (85, 92, 102), 1)
 
 
 def _draw_indian_actor(
@@ -152,108 +236,50 @@ def _draw_indian_actor(
     z_m: float,
     w: int,
     h: int,
-    wet_glare: float,
-    night_factor: float,
 ) -> None:
+    if z_m < 2.8 or z_m > 55.0:
+        return
     px, py, scale = _project_road_point(x_m, z_m, w, h)
-    if py < int(h * 0.35) or py > h + 40 or px < -120 or px > w + 120:
+    if py < int(h * 0.36) or py > h + 30 or px < -100 or px > w + 100:
         return
 
     if actor_type == "auto_rickshaw":
         bw = max(18, int(1.38 * scale))
         bh = max(22, int(1.68 * scale))
-        x1, y1 = px - bw // 2, py - bh
-        x2, y2 = px + bw // 2, py
-        # Classic Indian green/yellow auto-rickshaw body
-        cv2.rectangle(canvas, (x1, y1 + int(bh * 0.32)), (x2, y2), (24, 155, 38), -1)
-        cv2.rectangle(canvas, (x1 + 2, y1), (x2 - 2, y1 + int(bh * 0.42)), (25, 200, 245), -1)
-        # Rear windshield
+        x1, y1, x2, y2 = px - bw // 2, py - bh, px + bw // 2, py
+        cv2.rectangle(canvas, (x1, y1 + int(bh * 0.32)), (x2, y2), (32, 165, 48), -1)
+        cv2.rectangle(canvas, (x1 + 2, y1), (x2 - 2, y1 + int(bh * 0.42)), (32, 210, 248), -1)
         cv2.rectangle(canvas, (x1 + int(bw * 0.2), y1 + int(bh * 0.1)), (x2 - int(bw * 0.2), y1 + int(bh * 0.36)), (28, 34, 42), -1)
-        # Taillights (dimmed/masked by rain glare)
-        tl_alpha = max(0.35, 1.0 - 0.55 * wet_glare)
-        tl_color = (int(40 * tl_alpha), int(40 * tl_alpha), int(255 * tl_alpha))
-        cv2.circle(canvas, (x1 + max(3, bw // 6), y2 - max(4, bh // 6)), max(2, bw // 12), tl_color, -1)
-        cv2.circle(canvas, (x2 - max(3, bw // 6), y2 - max(4, bh // 6)), max(2, bw // 12), tl_color, -1)
-        # Wet asphalt reflection under auto
-        if wet_glare > 0.2:
-            cv2.ellipse(canvas, (px, y2 + 4), (bw // 2, max(3, bh // 8)), 0, 0, 360, (25, 95, 120), -1)
+        cv2.circle(canvas, (x1 + max(3, bw // 6), y2 - max(4, bh // 6)), max(2, bw // 12), (40, 45, 245), -1)
+        cv2.circle(canvas, (x2 - max(3, bw // 6), y2 - max(4, bh // 6)), max(2, bw // 12), (40, 45, 245), -1)
 
     elif actor_type == "two_wheeler":
         bw = max(10, int(0.75 * scale))
         bh = max(18, int(1.48 * scale))
-        x1, y1 = px - bw // 2, py - bh
-        x2, y2 = px + bw // 2, py
-        cv2.rectangle(canvas, (x1, y1 + int(bh * 0.3)), (x2, y2), (175, 80, 45), -1)
-        cv2.circle(canvas, (px, y1 + max(4, bh // 6)), max(3, bw // 3), (35, 35, 45), -1)  # helmet
-        cv2.circle(canvas, (px, y2 - max(3, bh // 5)), max(2, bw // 5), (30, 30, 240), -1)
+        x1, y1, x2, y2 = px - bw // 2, py - bh, px + bw // 2, py
+        cv2.rectangle(canvas, (x1, y1 + int(bh * 0.3)), (x2, y2), (185, 92, 48), -1)
+        cv2.circle(canvas, (px, y1 + max(4, bh // 6)), max(3, bw // 3), (38, 42, 50), -1)
 
-    elif actor_type == "bus":
-        bw = max(32, int(2.45 * scale))
-        bh = max(36, int(3.05 * scale))
-        x1, y1 = px - bw // 2, py - bh
-        x2, y2 = px + bw // 2, py
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), (165, 95, 35), -1)  # BMTC blue/white vibe
-        cv2.rectangle(canvas, (x1 + 3, y1 + 4), (x2 - 3, y1 + int(bh * 0.35)), (45, 58, 72), -1)
-        cv2.circle(canvas, (x1 + 6, y2 - 8), max(2, bw // 16), (30, 30, 235), -1)
-        cv2.circle(canvas, (x2 - 6, y2 - 8), max(2, bw // 16), (30, 30, 235), -1)
-
-    elif actor_type == "truck":
-        bw = max(30, int(2.4 * scale))
-        bh = max(36, int(3.1 * scale))
-        x1, y1 = px - bw // 2, py - bh
-        x2, y2 = px + bw // 2, py
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), (45, 110, 195), -1)
-        # Oncoming high beams if night
-        if night_factor > 0.4:
-            overlay = canvas.copy()
-            cv2.circle(overlay, (x1 + bw // 4, y2 - bh // 4), max(12, bw // 2), (220, 245, 255), -1)
-            cv2.circle(overlay, (x2 - bw // 4, y2 - bh // 4), max(12, bw // 2), (220, 245, 255), -1)
-            cv2.addWeighted(overlay, 0.35, canvas, 0.65, 0, canvas)
+    elif actor_type == "car":
+        bw = max(22, int(1.82 * scale))
+        bh = max(18, int(1.45 * scale))
+        x1, y1, x2, y2 = px - bw // 2, py - bh, px + bw // 2, py
+        cv2.rectangle(canvas, (x1, y1 + int(bh * 0.35)), (x2, y2), (195, 130, 85), -1)
+        cv2.rectangle(canvas, (x1 + int(bw * 0.14), y1), (x2 - int(bw * 0.14), y1 + int(bh * 0.45)), (170, 115, 75), -1)
 
     elif actor_type == "pedestrian":
         bw = max(8, int(0.55 * scale))
         bh = max(18, int(1.65 * scale))
-        x1, y1 = px - bw // 2, py - bh
-        x2, y2 = px + bw // 2, py
-        cv2.rectangle(canvas, (x1, y1 + bh // 4), (x2, y2), (60, 175, 225), -1)
-        cv2.circle(canvas, (px, y1 + bh // 7), max(3, bw // 2), (160, 195, 225), -1)
+        x1, y1, x2, y2 = px - bw // 2, py - bh, px + bw // 2, py
+        cv2.rectangle(canvas, (x1, y1 + bh // 4), (x2, y2), (65, 175, 225), -1)
+        cv2.circle(canvas, (px, y1 + bh // 7), max(3, bw // 2), (170, 200, 230), -1)
 
     elif actor_type == "cow_stray":
         bw = max(16, int(1.35 * scale))
         bh = max(16, int(1.35 * scale))
-        x1, y1 = px - bw // 2, py - bh
-        x2, y2 = px + bw // 2, py
-        cv2.rectangle(canvas, (x1, y1 + bh // 4), (x2, y2), (210, 215, 220), -1)
-        cv2.circle(canvas, (x1 + bw // 5, y1 + bh // 3), max(3, bw // 5), (190, 190, 195), -1)
-
-
-def _render_road_canvas(w: int, h: int, t: float, is_rain: bool, label: str) -> np.ndarray:
-    """Renders a clean perspective Indian road background for any camera angle."""
-    frame = np.zeros((h, w, 3), dtype=np.uint8)
-    horizon_y = int(h * 0.44)
-    sky_top = (28, 24, 22) if is_rain else (18, 16, 22)
-    sky_bot = (62, 58, 52) if is_rain else (36, 32, 42)
-    for y in range(horizon_y):
-        alpha = y / max(1, horizon_y)
-        frame[y, :] = [int(sky_top[k] * (1 - alpha) + sky_bot[k] * alpha) for k in range(3)]
-    road_top = (44, 42, 46) if is_rain else (32, 32, 36)
-    road_bot = (32, 34, 38) if is_rain else (24, 24, 28)
-    for y in range(horizon_y, h):
-        alpha = (y - horizon_y) / max(1, h - horizon_y)
-        frame[y, :] = [int(road_top[k] * (1 - alpha) + road_bot[k] * alpha) for k in range(3)]
-    for dash in range(8):
-        z1 = 4.0 + ((dash * 8.0 - (t * 11.5)) % 64.0)
-        z2 = z1 + 2.2
-        for lx in (-1.75, 1.75):
-            if (dash + (1 if lx > 0 else 0)) % 3 == 0:
-                continue
-            x1, y1, _ = _project_road_point(lx, z1, w, h)
-            x2, y2, _ = _project_road_point(lx, z2, w, h)
-            if horizon_y < y1 < h and horizon_y < y2 < h:
-                cv2.line(frame, (x1, y1), (x2, y2), (115, 120, 125), max(1, (y1 - horizon_y) // 30))
-    cv2.rectangle(frame, (0, 0), (w, 22), (10, 14, 22), -1)
-    cv2.putText(frame, label, (8, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (56, 189, 248), 1, cv2.LINE_AA)
-    return frame
+        x1, y1, x2, y2 = px - bw // 2, py - bh, px + bw // 2, py
+        cv2.rectangle(canvas, (x1, y1 + bh // 4), (x2, y2), (215, 220, 225), -1)
+        cv2.circle(canvas, (x1 + bw // 5, y1 + bh // 3), max(3, bw // 5), (195, 195, 200), -1)
 
 
 def stitch_four_cameras_to_mp4(
@@ -301,41 +327,41 @@ def stitch_four_cameras_to_mp4(
 
 
 def generate_indian_dashcam_clip(preset_id: str, out_path: Path) -> tuple[Path, ClipPreset]:
-    """Renders a realistic synthetic Indian dashcam MP4 with wet glare, faded lanes, and chaotic actors."""
+    """Renders clean, distinct 4-camera or single-dashcam Indian road footage with hazards & small objects."""
     preset = PRESETS.get(preset_id, PRESETS["surround_4cam_pothole_bump"])
-    w, h = 854, 480
     total_frames = int(preset.duration_s * preset.fps)
-    rng = np.random.default_rng(42 if preset.preset_id == "bengaluru_orr_rain" else 99)
 
     if preset.preset_id == "surround_4cam_pothole_bump":
         qw, qh = 427, 240
         frames_4cam: list[np.ndarray] = []
         for i in range(total_frames):
             t = i / preset.fps
-            # 1. FRONT CAM: Unmarked speed bump + deep pothole + crossing cow + auto cut-in
-            q_front = _render_road_canvas(qw, qh, t, True, "FRONT CAM | POTHOLE & SPEED BUMP")
-            sb_z = max(4.2, 30.0 - t * 2.5)
-            p1, p2 = _project_road_point(-3.4, sb_z, qw, qh), _project_road_point(3.4, sb_z, qw, qh)
-            cv2.line(q_front, (p1[0], p1[1]), (p2[0], p2[1]), (92, 88, 82), 5)
-            pot_z = max(4.5, 38.0 - t * 2.5)
-            pp, py_p, sc_p = _project_road_point(-0.25, pot_z, qw, qh)
-            cv2.ellipse(q_front, (pp, py_p), (max(10, int(0.8 * sc_p)), max(4, int(0.28 * sc_p))), 0, 0, 360, (18, 22, 28), -1)
-            auto_x = max(-0.1, 2.8 - max(0.0, (t - 2.0) * 0.65))
-            _draw_indian_actor(q_front, "auto_rickshaw", auto_x, max(6.0, 22.0 - t * 0.9), qw, qh, 0.72, 0.55)
-            _draw_indian_actor(q_front, "cow_stray", -2.9 + min(2.6, max(0.0, (t - 3.5) * 0.55)), max(7.0, 32.0 - t * 1.6), qw, qh, 0.55, 0.55)
+            loop_t = t % 10.0
 
-            # 2. REAR CAM: Tailgating SUV/truck + receding road bumps
-            q_rear = _render_road_canvas(qw, qh, -t, True, "REAR CAM | TAILGATING MONITOR")
-            _draw_indian_actor(q_rear, "truck", 0.2, 12.0 + 1.5 * math.sin(t), qw, qh, 0.65, 0.7)
+            # 1. FRONT CAM: Speed bump + Pothole + Puddle + Toy + Small Rock + Auto-Rickshaw
+            q_front = _render_road_canvas(qw, qh, loop_t, "FRONT CAM | ROAD & SMALL OBJECTS")
+            _draw_road_hazard(q_front, "puddle", -1.4, max(4.5, 22.0 - loop_t * 1.6), qw, qh)
+            _draw_road_hazard(q_front, "speed_bump", 0.0, max(4.5, 26.0 - loop_t * 1.8), qw, qh)
+            _draw_road_hazard(q_front, "pothole", -0.35, max(4.5, 31.0 - loop_t * 1.9), qw, qh)
+            _draw_road_hazard(q_front, "toy_object", 0.55, max(4.5, 19.0 - loop_t * 1.4), qw, qh)
+            _draw_road_hazard(q_front, "small_rock", 1.35, max(4.5, 24.0 - loop_t * 1.5), qw, qh)
+            auto_x = max(-0.1, 2.7 - max(0.0, (loop_t - 2.2) * 0.65))
+            _draw_indian_actor(q_front, "auto_rickshaw", auto_x, max(7.0, 24.0 - loop_t * 0.8), qw, qh)
 
-            # 3. LEFT ORVM: Two-wheeler weaving in left blind spot + shoulder pothole
-            q_left = _render_road_canvas(qw, qh, t, True, "LEFT ORVM | BLIND-SPOT SCOOTER")
-            _draw_indian_actor(q_left, "two_wheeler", -0.8 + 0.5 * math.sin(t * 1.8), 9.5 - 0.3 * t, qw, qh, 0.7, 0.55)
+            # 2. REAR CAM: Following car + receding puddle
+            q_rear = _render_road_canvas(qw, qh, -loop_t, "REAR CAM | TAILGATER & REAR ROAD")
+            _draw_road_hazard(q_rear, "puddle", 1.2, 7.0 + loop_t * 1.4, qw, qh)
+            _draw_indian_actor(q_rear, "car", 0.1, 13.5 + 1.4 * math.sin(loop_t), qw, qh)
 
-            # 4. RIGHT ORVM: Overtaking bus + pedestrian near curb
-            q_right = _render_road_canvas(qw, qh, t, True, "RIGHT ORVM | CURB & OVERTAKE")
-            _draw_indian_actor(q_right, "bus", 1.1, 18.0 - 0.7 * t, qw, qh, 0.65, 0.55)
-            _draw_indian_actor(q_right, "pedestrian", 2.2, 14.0 - 0.5 * t, qw, qh, 0.55, 0.55)
+            # 3. LEFT ORVM: Two-wheeler in blind spot + roadside pothole
+            q_left = _render_road_canvas(qw, qh, loop_t, "LEFT ORVM | BLIND SPOT & SHOULDER")
+            _draw_road_hazard(q_left, "pothole", -1.6, max(4.5, 18.0 - loop_t * 1.1), qw, qh)
+            _draw_indian_actor(q_left, "two_wheeler", -0.7 + 0.4 * math.sin(loop_t * 1.5), 10.5 - 0.2 * loop_t, qw, qh)
+
+            # 4. RIGHT ORVM: Stray cow / pedestrian + rock near curb
+            q_right = _render_road_canvas(qw, qh, loop_t, "RIGHT ORVM | CURB & DEBRIS")
+            _draw_road_hazard(q_right, "small_rock", 1.4, max(4.5, 16.0 - loop_t * 1.0), qw, qh)
+            _draw_indian_actor(q_right, "pedestrian", 2.1, 14.0 - 0.35 * loop_t, qw, qh)
 
             top = np.hstack([q_front, q_rear])
             bot = np.hstack([q_left, q_right])
@@ -343,180 +369,28 @@ def generate_indian_dashcam_clip(preset_id: str, out_path: Path) -> tuple[Path, 
             cv2.line(grid, (qw, 0), (qw, qh * 2), (56, 189, 248), 2)
             cv2.line(grid, (0, qh), (qw * 2, qh), (56, 189, 248), 2)
             frames_4cam.append(grid)
+
         write_h264_mp4(frames_4cam, out_path, preset.fps)
         return out_path, preset
 
-    is_rain = preset.preset_id == "bengaluru_orr_rain"
+    # Single front dashcam presets
+    w, h = 854, 480
     frames: list[np.ndarray] = []
-
     for i in range(total_frames):
         t = i / preset.fps
-        # Sky & twilight/monsoon gradient
-        frame = np.zeros((h, w, 3), dtype=np.uint8)
-        sky_top = (28, 24, 22) if is_rain else (16, 14, 18)
-        sky_bot = (62, 58, 52) if is_rain else (34, 30, 38)
-        horizon_y = int(h * 0.44)
-        for y in range(horizon_y):
-            alpha = y / max(1, horizon_y)
-            c = [int(sky_top[k] * (1 - alpha) + sky_bot[k] * alpha) for k in range(3)]
-            frame[y, :] = c
-
-        # Wet / dark asphalt ground
-        road_top_c = (44, 42, 46) if is_rain else (28, 28, 32)
-        road_bot_c = (32, 34, 38) if is_rain else (22, 22, 26)
-        for y in range(horizon_y, h):
-            alpha = (y - horizon_y) / max(1, h - horizon_y)
-            c = [int(road_top_c[k] * (1 - alpha) + road_bot_c[k] * alpha) for k in range(3)]
-            frame[y, :] = c
-
-        # Roadside clutter (buildings / metro pillars / trees)
-        for p in range(6):
-            z_pillar = 8.0 + ((p * 14.0 - (t * 11.0)) % 78.0)
-            px_l, py_l, sc_l = _project_road_point(-7.2, z_pillar, w, h)
-            pw = max(6, int(0.8 * sc_l))
-            ph = max(25, int(4.8 * sc_l))
-            cv2.rectangle(frame, (px_l - pw, py_l - ph), (px_l + pw, py_l), (48, 50, 56), -1)
-            # Dim amber streetlight
-            if p % 2 == 0:
-                cv2.circle(frame, (px_l + pw, py_l - ph + 4), max(2, pw // 2), (90, 195, 245), -1)
-
-        # Faded Indian lane markings (only intermittently visible)
-        for dash in range(10):
-            z1 = 4.0 + ((dash * 7.5 - (t * 11.5)) % 68.0)
-            z2 = z1 + 2.4
-            for lane_x in (-1.75, 1.75):
-                # Simulate 65% faded segments
-                if (dash + (1 if lane_x > 0 else 0)) % 3 == 0:
-                    continue
-                x1, y1, _ = _project_road_point(lane_x, z1, w, h)
-                x2, y2, _ = _project_road_point(lane_x, z2, w, h)
-                if horizon_y < y1 < h and horizon_y < y2 < h:
-                    cv2.line(frame, (x1, y1), (x2, y2), (115, 120, 125), max(1, (y1 - horizon_y) // 35))
-
-        # Wet road puddle glare patches
-        if is_rain:
-            for g in range(4):
-                gz = 7.0 + ((g * 15.0 - (t * 11.0)) % 55.0)
-                gx = -2.0 + g * 1.4
-                px_g, py_g, sc_g = _project_road_point(gx, gz, w, h)
-                cv2.ellipse(
-                    frame,
-                    (px_g, py_g),
-                    (max(12, int(1.3 * sc_g)), max(3, int(0.25 * sc_g))),
-                    0,
-                    0,
-                    360,
-                    (68, 72, 82),
-                    -1,
-                )
-
-        if is_rain:
-            # Actor 1: Auto-rickshaw starts in right lane (x=+3.0) and aggressively cuts into ego lane (x=0.0) between t=4..9s
-            if t < 4.0:
-                auto_x = 3.1 - 0.1 * t
-                auto_z = 26.0 - 1.2 * t
-            elif t < 9.2:
-                prog = (t - 4.0) / 5.2
-                auto_x = 2.7 * (1 - prog) + (-0.15) * prog
-                auto_z = 21.2 - 1.9 * (t - 4.0)
-            else:
-                auto_x = -0.15 + 0.15 * math.sin(t * 2.0)
-                auto_z = 11.3 + 0.8 * (t - 9.2)
-
-            # Actor 2: Two-wheeler weaving into left blind spot
-            scoot_x = -2.2 + 0.65 * math.sin(t * 1.1)
-            scoot_z = 14.5 - 0.55 * t if t < 10 else 9.0 + 0.7 * (t - 10)
-
-            # Actor 3: Slow BMTC bus ahead-right
-            bus_x = 3.8
-            bus_z = 38.0 - 0.8 * t
-
-            actors = sorted(
-                [
-                    ("bus", bus_x, bus_z),
-                    ("auto_rickshaw", auto_x, auto_z),
-                    ("two_wheeler", scoot_x, scoot_z),
-                ],
-                key=lambda item: -item[2],
-            )
-            for atype, ax, az in actors:
-                _draw_indian_actor(frame, atype, ax, az, w, h, wet_glare=0.82, night_factor=0.6)
-
-            # Rain streaks & wiper blur
-            for _ in range(95):
-                rx = int(rng.integers(0, w))
-                ry = int(rng.integers(0, h))
-                cv2.line(frame, (rx, ry), (rx - 3, ry + 14), (165, 175, 190), 1)
-        elif preset.preset_id == "bengaluru_80kmh_pothole_cow":
-            # Unmarked speed breaker followed immediately by a deep waterlogged pothole
-            sb_z = max(4.0, 42.0 - t * 3.8)
-            p1 = _project_road_point(-3.5, sb_z, w, h)
-            p2 = _project_road_point(3.5, sb_z, w, h)
-            cv2.line(frame, (p1[0], p1[1]), (p2[0], p2[1]), (85, 82, 78), 6)
-
-            pot_z = max(4.0, 50.0 - t * 3.8)
-            pp, py_p, sc_p = _project_road_point(-0.35, pot_z, w, h)
-            cv2.ellipse(
-                frame,
-                (pp, py_p),
-                (max(14, int(0.85 * sc_p)), max(4, int(0.28 * sc_p))),
-                0,
-                0,
-                360,
-                (22, 24, 30),
-                -1,
-            )
-
-            # Cow stepping out from left shoulder into ego lane around t=3..7s
-            cow_x = -3.4 + min(3.4, max(0.0, (t - 2.0) * 0.65))
-            cow_z = max(5.0, 56.0 - t * 4.4)
-            auto_z = 36.0 - t * 1.5
-
-            actors = sorted(
-                [
-                    ("auto_rickshaw", 3.1, auto_z),
-                    ("cow_stray", cow_x, cow_z),
-                ],
-                key=lambda item: -item[2],
-            )
-            for atype, ax, az in actors:
-                _draw_indian_actor(frame, atype, ax, az, w, h, wet_glare=0.58, night_factor=0.65)
-            for _ in range(55):
-                rx = int(rng.integers(0, w))
-                ry = int(rng.integers(0, h))
-                cv2.line(frame, (rx, ry), (rx - 4, ry + 16), (160, 172, 188), 1)
+        frame = _render_road_canvas(w, h, t, f"FRONT DASHCAM | {preset.location}")
+        if preset.preset_id == "bengaluru_80kmh_pothole_cow":
+            _draw_road_hazard(frame, "speed_bump", 0.0, max(4.5, 34.0 - t * 2.7), w, h)
+            _draw_road_hazard(frame, "pothole", -0.3, max(4.5, 40.0 - t * 2.7), w, h)
+            _draw_road_hazard(frame, "small_rock", 0.9, max(4.5, 28.0 - t * 2.2), w, h)
+            cow_x = -3.2 + min(3.2, max(0.0, (t - 2.0) * 0.65))
+            _draw_indian_actor(frame, "cow_stray", cow_x, max(6.5, 42.0 - t * 2.8), w, h)
         else:
-            # Unmarked speed breaker stripe near z = 18 - t*1.1
-            sb_z = max(4.0, 26.0 - t * 1.4)
-            p1 = _project_road_point(-3.5, sb_z, w, h)
-            p2 = _project_road_point(3.5, sb_z, w, h)
-            cv2.line(frame, (p1[0], p1[1]), (p2[0], p2[1]), (72, 72, 78), 5)
-
-            # Oncoming truck with high-beam glare
-            truck_z = max(5.0, 48.0 - t * 3.2)
-            bus_z = 28.0 - t * 0.4
-            ped_x = 2.6 - max(0.0, (t - 4.0) * 0.45)
-            ped_z = 19.0 - t * 0.5
-            cow_x = -3.2 + 0.25 * math.sin(t)
-            cow_z = 24.0 - t * 0.6
-
-            actors = sorted(
-                [
-                    ("truck", -3.4, truck_z),
-                    ("bus", 3.3, bus_z),
-                    ("pedestrian", ped_x, ped_z),
-                    ("cow_stray", cow_x, cow_z),
-                ],
-                key=lambda item: -item[2],
-            )
-            for atype, ax, az in actors:
-                _draw_indian_actor(frame, atype, ax, az, w, h, wet_glare=0.25, night_factor=0.88)
-
-        # Dashcam HUD watermark
-        cv2.rectangle(frame, (0, h - 26), (w, h), (12, 14, 18), -1)
-        hud_spd = "80 km/h" if preset.preset_id == "bengaluru_80kmh_pothole_cow" else "46 km/h"
-        hud = f"DASHCAM REC | {preset.location} | {t:05.2f}s | 1080p->854p | EGO {hud_spd}"
-        cv2.putText(frame, hud, (12, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (195, 210, 225), 1, cv2.LINE_AA)
+            _draw_road_hazard(frame, "puddle", -1.2, max(4.5, 24.0 - t * 1.4), w, h)
+            _draw_road_hazard(frame, "toy_object", 0.4, max(4.5, 20.0 - t * 1.3), w, h)
+            auto_x = max(-0.1, 2.9 - max(0.0, (t - 2.5) * 0.65))
+            _draw_indian_actor(frame, "auto_rickshaw", auto_x, max(7.0, 24.0 - t * 0.9), w, h)
+            _draw_indian_actor(frame, "two_wheeler", -2.0 + 0.5 * math.sin(t), 13.0, w, h)
         frames.append(frame)
 
     write_h264_mp4(frames, out_path, preset.fps)

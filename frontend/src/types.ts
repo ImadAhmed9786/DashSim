@@ -87,6 +87,21 @@ export interface GaussianSplatPoint {
   semantic: string;
 }
 
+export interface WorldObject3D {
+  id: string;
+  kind: string;
+  label: string;
+  x_m: number;
+  z_m: number;
+  width_m: number;
+  length_m: number;
+  elevation_cm: number;
+  speed_mps: number;
+  oem_detected: boolean;
+  dashsim_detected: boolean;
+  adas_action: string;
+}
+
 export interface Stage2Result {
   scene_id: string;
   clip_id: string;
@@ -106,6 +121,7 @@ export interface Stage2Result {
   road_mesh_obj_url?: string;
   elevation_profile?: Array<{ s_m: number; elevation_cm: number }>;
   surface_anomalies?: RoadSurfaceAnomaly[];
+  world_objects?: WorldObject3D[];
 }
 
 export interface AdversarialVariation {

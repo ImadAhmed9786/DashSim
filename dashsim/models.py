@@ -163,6 +163,7 @@ class Stage2Result:
     road_mesh_obj_url: str = ""
     elevation_profile: list[dict[str, float]] = field(default_factory=list)
     surface_anomalies: list[RoadSurfaceAnomaly] = field(default_factory=list)
+    world_objects: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

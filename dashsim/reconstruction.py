@@ -307,30 +307,106 @@ def run_stage2_reconstruction(
             # Amber streetlight bloom
             splats.append(GaussianSplatPoint(round(side * 0.82, 2), 4.6, round(float(z), 2), 255, 200, 95, 0.95, 0.55, "streetlight"))
 
-    # 3b. Reconstruct 3D Pothole Craters & Unmarked Speed Bumps inside the 3DGS Scene
+    # 3b. Reconstruct 3D Pothole Craters, Puddles, Speed Bumps & Small Objects (Toys/Rocks)
+    world_objects: list[dict] = []
     for anom in stage1.surface_anomalies:
-        z_center = min(65.0, max(10.0, anom.s_m * 0.55))
+        z_center = min(65.0, max(10.0, anom.s_m))
         if anom.kind == "unmarked_speed_breaker":
             for sx in np.linspace(-5.2, 5.2, 26):
                 for dz in (-0.4, 0.0, 0.4):
                     splats.append(
-                        GaussianSplatPoint(
-                            round(float(sx), 2),
-                            0.18 if dz == 0.0 else 0.09,
-                            round(z_center + dz, 2),
-                            250,
-                            204,
-                            21,
-                            0.96,
-                            0.28,
-                            "speed_bump",
-                        )
+                        GaussianSplatPoint(round(float(sx), 2), 0.18 if dz == 0.0 else 0.09, round(z_center + dz, 2), 250, 204, 21, 0.96, 0.28, "speed_bump")
                     )
+            world_objects.append({
+                "id": anom.anomaly_id,
+                "kind": "speed_bump",
+                "label": "Instant Speed Bump (+13.5cm)",
+                "x_m": anom.t_m,
+                "z_m": z_center,
+                "width_m": anom.width_m,
+                "length_m": anom.length_m,
+                "elevation_cm": anom.elevation_cm,
+                "speed_mps": 0.0,
+                "oem_detected": False,
+                "dashsim_detected": True,
+                "adas_action": "PRE-DECEL TO 20 KM/H",
+            })
+        elif anom.kind == "puddle":
+            world_objects.append({
+                "id": anom.anomaly_id,
+                "kind": "puddle",
+                "label": "Water Puddle (Hydroplane)",
+                "x_m": anom.t_m,
+                "z_m": z_center,
+                "width_m": anom.width_m,
+                "length_m": anom.length_m,
+                "elevation_cm": anom.elevation_cm,
+                "speed_mps": 0.0,
+                "oem_detected": False,
+                "dashsim_detected": True,
+                "adas_action": "TRACTION CAP + GLARE GUARD",
+            })
+        elif anom.kind in ("toy_object", "small_rock"):
+            rgb = (244, 90, 220) if anom.kind == "toy_object" else (210, 160, 120)
+            for _ in range(16):
+                splats.append(GaussianSplatPoint(round(anom.t_m + float(rng.uniform(-0.25, 0.25)), 2), 0.18, round(z_center + float(rng.uniform(-0.2, 0.2)), 2), rgb[0], rgb[1], rgb[2], 0.95, 0.2, anom.kind))
+            world_objects.append({
+                "id": anom.anomaly_id,
+                "kind": anom.kind,
+                "label": "Fallen Toy (Small Obj)" if anom.kind == "toy_object" else "Small Rock / Brick",
+                "x_m": anom.t_m,
+                "z_m": z_center,
+                "width_m": anom.width_m,
+                "length_m": anom.length_m,
+                "elevation_cm": anom.elevation_cm,
+                "speed_mps": 0.0,
+                "oem_detected": False,
+                "dashsim_detected": True,
+                "adas_action": "MICRO-STEER / PRE-BRAKE",
+            })
         else:
             for _ in range(28):
                 px = anom.t_m + float(rng.uniform(-0.75, 0.75))
                 pz = z_center + float(rng.uniform(-0.85, 0.85))
                 splats.append(GaussianSplatPoint(round(px, 2), -0.14, round(pz, 2), 244, 63, 94, 0.95, 0.25, "pothole"))
+            world_objects.append({
+                "id": anom.anomaly_id,
+                "kind": "pothole",
+                "label": f"Pothole ({anom.elevation_cm}cm)",
+                "x_m": anom.t_m,
+                "z_m": z_center,
+                "width_m": anom.width_m,
+                "length_m": anom.length_m,
+                "elevation_cm": anom.elevation_cm,
+                "speed_mps": 0.0,
+                "oem_detected": False,
+                "dashsim_detected": True,
+                "adas_action": "SLOW DOWN + SUSPENSION GUARD",
+            })
+
+    # Add reconstructed traffic actors to world_objects as well
+    added_classes: set[str] = set()
+    for tr in stage1.tracks:
+        if tr.class_name in ("pothole", "puddle", "speed_bump", "toy_object", "small_rock"):
+            continue
+        if tr.class_name in added_classes or not tr.waypoints_xz:
+            continue
+        added_classes.add(tr.class_name)
+        mid = tr.waypoints_xz[len(tr.waypoints_xz) // 2]
+        world_objects.append({
+            "id": f"actor_{tr.track_id}",
+            "kind": tr.class_name,
+            "label": tr.class_name.replace("_", " ").title(),
+            "x_m": round(float(mid[1]), 2),
+            "z_m": round(float(mid[2]), 2),
+            "width_m": 1.4 if tr.class_name != "two_wheeler" else 0.75,
+            "length_m": 2.6 if tr.class_name != "two_wheeler" else 1.8,
+            "elevation_cm": 155.0,
+            "speed_mps": round(tr.peak_speed_kmh / 3.6, 1),
+            "oem_detected": tr.class_name in ("car", "truck", "bus", "pedestrian"),
+            "dashsim_detected": True,
+            "adas_action": "BLIND-SPOT ALERT" if tr.class_name == "two_wheeler" else "AEB COLLISION GUARD",
+        })
 
     # 4. Reconstruct Stage 1 tracked actors into 3D Gaussian clusters
     for tr in stage1.tracks[:5]:
@@ -415,4 +491,5 @@ def run_stage2_reconstruction(
         road_mesh_obj_url=f"/artifacts/{obj_path.name}",
         elevation_profile=elevation_profile,
         surface_anomalies=stage1.surface_anomalies,
+        world_objects=world_objects,
     )

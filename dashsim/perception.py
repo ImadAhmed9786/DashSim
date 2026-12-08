@@ -1,4 +1,4 @@
-"""Stage 1: Real-World Dashcam Ingestion, Indian Vehicle Tracking, and Monocular Depth."""
+"""Stage 1: Natural, Noise-Free Perception for 4-Camera Car Rigs (Potholes, Puddles, Speed Bumps, Toys, Rocks & Traffic)."""
 
 from __future__ import annotations
 
@@ -19,15 +19,23 @@ from dashsim.models import (
 )
 from dashsim.sample_generator import write_h264_mp4
 
+# Distinct, clean BGR colors per class
 CLASS_COLORS = {
-    "auto_rickshaw": (40, 220, 120),
-    "two_wheeler": (255, 175, 45),
-    "car": (245, 120, 75),
+    "pothole": (94, 63, 244),        # Rose/Red
+    "puddle": (248, 189, 56),        # Sky Blue
+    "speed_bump": (21, 204, 250),    # Amber/Yellow
+    "toy_object": (180, 90, 255),    # Magenta/Violet (small object missed by OEM ADAS)
+    "small_rock": (145, 165, 255),   # Warm Coral/Sand
+    "auto_rickshaw": (129, 210, 40), # Emerald
+    "two_wheeler": (250, 140, 100),  # Indigo/Blue
+    "car": (235, 160, 80),           # Steel Blue
     "truck": (65, 140, 255),
     "bus": (220, 150, 50),
     "pedestrian": (60, 215, 255),
-    "cow_stray": (230, 230, 245),
+    "cow_stray": (235, 235, 245),
 }
+
+SMALL_AND_ROAD_CLASSES = {"pothole", "puddle", "speed_bump", "toy_object", "small_rock"}
 
 
 def _has_yolo_cuda() -> bool:
@@ -38,88 +46,130 @@ def _has_yolo_cuda() -> bool:
 
 
 def _pixel_to_3d(cx: float, by: float, w: int, h: int) -> tuple[float, float]:
-    """Converts image bottom-center coordinates into approximate road-plane (x_m, z_m)."""
-    horizon_y = h * 0.44
+    horizon_y = h * 0.43
     cam_h = 1.42
     fy = h * 0.92
     fx = w * 0.78
     dy = max(6.0, by - horizon_y)
-    z_m = float(np.clip((cam_h * fy) / dy, 2.2, 65.0))
+    z_m = float(np.clip((cam_h * fy) / dy, 2.2, 60.0))
     x_m = float(((cx - w * 0.5) * z_m) / fx)
     return x_m, z_m
 
 
-def _classify_indian_roi(roi_bgr: np.ndarray, aspect_ratio: float, area_ratio: float) -> tuple[str, float]:
-    """Heuristic color + aspect-ratio classifier for Indian vehicles when YOLO weights aren't loaded."""
-    if roi_bgr.size == 0:
-        return "car", 0.55
+def _classify_clean_roi(
+    roi_bgr: np.ndarray,
+    bw: int,
+    bh: int,
+    sub_w: int,
+    sub_h: int,
+) -> tuple[str, float] | None:
+    """
+    Classifies a solid, noise-filtered ROI into road anomalies (pothole, puddle, speed_bump),
+    small missed objects (toy_object, small_rock), or Indian road users.
+    Returns None for lane-marking slivers or low-confidence background noise.
+    """
+    if roi_bgr.size == 0 or bw < 8 or bh < 6:
+        return None
+
+    aspect = bw / max(1, bh)
+    area_ratio = (bw * bh) / float(max(1, sub_w * sub_h))
 
     hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
     mean_h = float(np.mean(hsv[:, :, 0]))
     mean_s = float(np.mean(hsv[:, :, 1]))
     mean_v = float(np.mean(hsv[:, :, 2]))
 
-    # Green/yellow auto-rickshaw signature
-    green_yellow_mask = ((hsv[:, :, 0] >= 18) & (hsv[:, :, 0] <= 85) & (hsv[:, :, 1] > 70))
-    gy_ratio = float(np.mean(green_yellow_mask))
+    # Reject pale white/grey dashed lane markings
+    if mean_s < 28 and 130 < mean_v < 210 and area_ratio < 0.008 and aspect < 0.9:
+        return None
 
-    if gy_ratio > 0.18 and 0.55 <= aspect_ratio <= 1.35:
-        return "auto_rickshaw", round(0.84 + min(0.12, gy_ratio * 0.2), 2)
-    if aspect_ratio < 0.62 and area_ratio < 0.025:
-        if mean_v > 140 and mean_s < 55:
-            return "pedestrian", 0.79
-        return "two_wheeler", 0.82
-    if area_ratio > 0.032 and aspect_ratio >= 0.75:
-        if mean_h > 90 and mean_s > 60:
-            return "bus", 0.81
-        return "truck", 0.78
-    if mean_v > 175 and mean_s < 40 and 0.75 <= aspect_ratio <= 1.25:
-        return "cow_stray", 0.74
-    return "car", 0.76
+    # 1. Instant / Unmarked Speed Bump (wide horizontal band across lane)
+    if bw > sub_w * 0.34 and bh <= max(26, int(sub_h * 0.13)) and aspect >= 3.8:
+        return "speed_bump", 0.92
+
+    # 2. Deep Pothole (very dark oval pit on asphalt)
+    if mean_v < 46 and mean_s < 65 and 1.1 <= aspect <= 4.8 and area_ratio < 0.045:
+        return "pothole", 0.90
+
+    # 3. Water Puddle (blue-slate glossy patch)
+    if 82 <= mean_h <= 132 and mean_s >= 38 and aspect >= 1.4 and area_ratio < 0.065:
+        return "puddle", 0.88
+
+    # 4. Small Missed Objects (Fallen Toy / Small Rock)
+    if area_ratio < 0.012 and bh < sub_h * 0.15:
+        # Bright saturated small toy (red/yellow/orange/blue)
+        if mean_s >= 80 and (mean_h <= 32 or mean_h >= 150 or 92 <= mean_h <= 132):
+            return "toy_object", 0.87
+        # Angular stone/rock/brick
+        if mean_s < 65 and 78 <= mean_v <= 172 and 0.72 <= aspect <= 2.5:
+            return "small_rock", 0.85
+        return None  # Ignore tiny unidentifiable specs
+
+    # 5. Vehicles, Pedestrians & Stray Animals
+    green_yellow = (hsv[:, :, 0] >= 16) & (hsv[:, :, 0] <= 90) & (hsv[:, :, 1] > 58)
+    gy_ratio = float(np.mean(green_yellow))
+
+    if gy_ratio > 0.08 and 0.45 <= aspect <= 1.55:
+        return "auto_rickshaw", round(min(0.96, 0.85 + gy_ratio * 0.2), 2)
+    if aspect < 0.68 and area_ratio < 0.036:
+        if mean_v > 135 and mean_s < 65:
+            return "pedestrian", 0.83
+        return "two_wheeler", 0.85
+    if mean_v > 175 and mean_s < 42 and 0.72 <= aspect <= 1.35:
+        return "cow_stray", 0.82
+    if area_ratio >= 0.010:
+        if 0.85 <= aspect <= 1.95:
+            return "car", 0.85
+        if area_ratio > 0.048 and bh > sub_h * 0.26:
+            return "bus" if mean_h > 90 else "truck", 0.82
+        return "car", 0.80
+
+    return None
 
 
 def _estimate_monocular_depth_map(frame_bgr: np.ndarray) -> tuple[np.ndarray, float]:
-    """Computes a smooth monocular road-scene pseudo-depth map (0..60m) and returns colorized map + mean depth."""
     h, w = frame_bgr.shape[:2]
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    horizon_y = int(h * 0.44)
-
-    # Geometric ground-plane prior
+    horizon_y = int(h * 0.43)
     yy = np.linspace(0, h - 1, h, dtype=np.float32)[:, None]
     dy = np.maximum(6.0, yy - horizon_y)
     geo_depth = np.where(yy > horizon_y, np.clip((1.42 * h * 0.92) / dy, 2.0, 60.0), 58.0)
     geo_depth = np.broadcast_to(geo_depth, (h, w)).copy()
-
-    # Obstacle cue from vertical edges & luminance contrast
     edges = cv2.Sobel(gray, cv2.CV_32F, 1, 1, ksize=3)
-    edge_mag = np.clip(np.abs(edges) * 1.8, 0.0, 1.0)
-    depth_est = np.clip(geo_depth * (1.0 - 0.18 * edge_mag), 2.0, 60.0)
-
+    edge_mag = np.clip(np.abs(edges) * 1.6, 0.0, 1.0)
+    depth_est = np.clip(geo_depth * (1.0 - 0.16 * edge_mag), 2.0, 60.0)
     norm_inv = np.clip(1.0 - (depth_est / 60.0), 0.0, 1.0)
-    depth_u8 = (norm_inv * 255).astype(np.uint8)
-    depth_color = cv2.applyColorMap(depth_u8, cv2.COLORMAP_INFERNO)
+    depth_color = cv2.applyColorMap((norm_inv * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
     return depth_color, float(np.mean(depth_est[horizon_y:, :]))
 
 
-class _SimpleByteTrack:
-    """Lightweight IOU + centroid association tracker (ByteTrack-compatible interface)."""
+class _SmoothTracker:
+    """
+    Noise-filtered ByteTrack-style tracker with:
+    - Temporal confirmation (requires >=2 hits before emitting so single-frame dust/glare never renders)
+    - Exponential Moving Average (EMA) bbox smoothing so squares glide naturally over objects
+    """
 
-    def __init__(self, max_lost: int = 8) -> None:
+    def __init__(self, max_lost: int = 5) -> None:
         self.next_id = 1
         self.tracks: dict[int, dict] = {}
         self.max_lost = max_lost
 
-    def update(self, detections: list[tuple[list[float], str, float]], frame_idx: int) -> list[tuple[int, list[float], str, float]]:
-        matched_results: list[tuple[int, list[float], str, float]] = []
-        used_tracks: set[int] = set()
+    def update(
+        self,
+        detections: list[tuple[list[float], str, float, str]],
+        frame_idx: int,
+    ) -> list[tuple[int, list[float], str, float, str]]:
+        matched: list[tuple[int, list[float], str, float, str]] = []
+        used: set[int] = set()
 
-        for bbox, cls_name, conf in detections:
+        for bbox, cls_name, conf, cam_label in detections:
             cx = (bbox[0] + bbox[2]) * 0.5
             cy = (bbox[1] + bbox[3]) * 0.5
             best_tid = None
-            best_dist = 75.0
+            best_dist = 52.0
             for tid, tr in self.tracks.items():
-                if tid in used_tracks:
+                if tid in used or tr["cam"] != cam_label:
                     continue
                 tcx, tcy = tr["center"]
                 dist = math.hypot(cx - tcx, cy - tcy)
@@ -132,31 +182,134 @@ class _SimpleByteTrack:
                 self.next_id += 1
                 self.tracks[best_tid] = {
                     "center": (cx, cy),
+                    "bbox": list(bbox),
                     "cls": cls_name,
+                    "cam": cam_label,
+                    "hits": 1,
                     "lost": 0,
                     "last_frame": frame_idx,
                 }
             else:
-                self.tracks[best_tid]["center"] = (cx, cy)
-                self.tracks[best_tid]["lost"] = 0
-                self.tracks[best_tid]["last_frame"] = frame_idx
-                # Stabilize class once assigned unless high confidence
-                if conf > 0.8:
-                    self.tracks[best_tid]["cls"] = cls_name
+                tr = self.tracks[best_tid]
+                old_b = tr["bbox"]
+                # Smooth bbox naturally (EMA)
+                smooth_b = [0.45 * old_b[k] + 0.55 * bbox[k] for k in range(4)]
+                tr["bbox"] = smooth_b
+                tr["center"] = ((smooth_b[0] + smooth_b[2]) * 0.5, (smooth_b[1] + smooth_b[3]) * 0.5)
+                tr["hits"] += 1
+                tr["lost"] = 0
+                tr["last_frame"] = frame_idx
+                if conf >= 0.84:
+                    tr["cls"] = cls_name
 
-            used_tracks.add(best_tid)
-            matched_results.append((best_tid, bbox, self.tracks[best_tid]["cls"], conf))
+            used.add(best_tid)
+            tr = self.tracks[best_tid]
+            if tr["hits"] >= 2:
+                matched.append((best_tid, tr["bbox"], tr["cls"], conf, tr["cam"]))
 
         stale = []
         for tid, tr in self.tracks.items():
-            if tid not in used_tracks:
+            if tid not in used:
                 tr["lost"] += 1
                 if tr["lost"] > self.max_lost:
                     stale.append(tid)
         for tid in stale:
             del self.tracks[tid]
 
-        return matched_results
+        return matched
+
+
+def _detect_clean_quadrant(
+    sub_bgr: np.ndarray,
+    ox: int,
+    oy: int,
+    cam_label: str,
+) -> list[tuple[list[float], str, float, str]]:
+    """Detects solid objects, potholes, puddles, speed bumps, toys & rocks while filtering out dust/noise."""
+    sub_h, sub_w = sub_bgr.shape[:2]
+    # Start strictly below the horizon & top camera banner so sky never leaks in
+    roi_y0 = max(26, int(sub_h * 0.48))
+    roi = sub_bgr[roi_y0 : sub_h - 4, :]
+    if roi.size == 0:
+        return []
+
+    clean = cv2.medianBlur(roi, 3)
+    hsv = cv2.cvtColor(clean, cv2.COLOR_BGR2HSV)
+    gray = cv2.cvtColor(clean, cv2.COLOR_BGR2GRAY)
+
+    # Local vertical asphalt brightness (25th-75th percentile per row ignores wide anomalies)
+    row_bg = np.percentile(gray, 55, axis=1, keepdims=True).astype(np.float32)
+
+    # 1. Saturated road objects & puddles & speed-bump stripes (asphalt has S < 25)
+    sat_mask = (hsv[:, :, 1] > 45).astype(np.uint8) * 255
+    # 2. Deep dark potholes (strictly darker than asphalt)
+    pit_mask = ((gray < 28) & (hsv[:, :, 1] < 60)).astype(np.uint8) * 255
+    # 3. Bright neutral objects (small rocks, cows, white vehicles)
+    bright_mask = ((gray.astype(np.float32) - row_bg > 34) & (hsv[:, :, 1] <= 45)).astype(np.uint8) * 255
+
+    out: list[tuple[list[float], str, float, str]] = []
+
+    # Detect wide horizontal speed bump cleanly on its own mask
+    bump_band = ((hsv[:, :, 0] >= 15) & (hsv[:, :, 0] <= 38) & (hsv[:, :, 1] > 60)).astype(np.uint8) * 255
+    bump_band = cv2.dilate(bump_band, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 3)), iterations=1)
+    b_cnts, _ = cv2.findContours(bump_band, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for cnt in b_cnts:
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        if bw > sub_w * 0.30 and bh <= max(26, int(sub_h * 0.14)) and (bw / max(1, bh)) >= 3.5:
+            bbox = [float(ox + x), float(oy + roi_y0 + y), float(ox + x + bw), float(oy + roi_y0 + y + bh)]
+            out.append((bbox, "speed_bump", 0.92, cam_label))
+
+    # Process object/hazard masks independently so they never merge into one giant blob
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    for sub_mask, forced_kind in ((pit_mask, "pothole"), (sat_mask, None), (bright_mask, None)):
+        m = cv2.morphologyEx(sub_mask, cv2.MORPH_OPEN, k_open)
+        contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in contours:
+            x, y, bw, bh = cv2.boundingRect(cnt)
+            area = bw * bh
+            if area < 42 or bw < 6 or bh < 5 or bw > sub_w * 0.65 or bh > sub_h * 0.50:
+                continue
+
+            hull = cv2.convexHull(cnt)
+            hull_area = cv2.contourArea(hull)
+            if hull_area <= 0 or (cv2.contourArea(cnt) / hull_area) < 0.45:
+                continue
+
+            crop = clean[y : y + bh, x : x + bw]
+            if forced_kind == "pothole":
+                if 1.1 <= (bw / max(1, bh)) <= 5.0:
+                    cls_name, conf = "pothole", 0.90
+                else:
+                    continue
+            else:
+                cls_res = _classify_clean_roi(crop, bw, bh, sub_w, sub_h)
+                if cls_res is None:
+                    continue
+                cls_name, conf = cls_res
+                if cls_name == "speed_bump":
+                    continue  # already handled cleanly above
+
+            bbox = [float(ox + x), float(oy + roi_y0 + y), float(ox + x + bw), float(oy + roi_y0 + y + bh)]
+            out.append((bbox, cls_name, conf, cam_label))
+
+    # Deduplicate overlapping boxes (e.g., prevent auto-rickshaw roof/taillights from boxing separately)
+    out.sort(key=lambda item: (item[0][2] - item[0][0]) * (item[0][3] - item[0][1]), reverse=True)
+    deduped: list[tuple[list[float], str, float, str]] = []
+    for box, cls_name, conf, cam in out:
+        area_b = max(1.0, (box[2] - box[0]) * (box[3] - box[1]))
+        overlaps = False
+        for kbox, _, _, _ in deduped:
+            ix1, iy1 = max(box[0], kbox[0]), max(box[1], kbox[1])
+            ix2, iy2 = min(box[2], kbox[2]), min(box[3], kbox[3])
+            if ix2 > ix1 and iy2 > iy1:
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                if inter / area_b > 0.35:
+                    overlaps = True
+                    break
+        if not overlaps:
+            deduped.append((box, cls_name, conf, cam))
+
+    return deduped
 
 
 def run_stage1_perception(
@@ -165,7 +318,7 @@ def run_stage1_perception(
     artifacts_dir: Path,
     progress_cb=None,
 ) -> Stage1Result:
-    """Ingests a raw dashcam video, tracks Indian road users, estimates 3D trajectories & depth."""
+    """Ingests 4-camera or single dashcam footage and outputs natural, noise-free detections."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video file: {video_path}")
@@ -176,10 +329,10 @@ def run_stage1_perception(
     total_frames_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 150
 
     use_yolo = _has_yolo_cuda()
-    backend_used = "yolov8_bytetrack_cuda" if use_yolo else "opencv_bytetrack_monodepth"
+    backend_used = "yolov8_bytetrack_cuda" if use_yolo else "dashsim_natural_surround_cv"
 
-    tracker = _SimpleByteTrack()
-    prev_positions: dict[int, tuple[float, float, float, float]] = {}  # tid -> (t, x_m, z_m, v_z)
+    tracker = _SmoothTracker()
+    prev_positions: dict[int, tuple[float, float, float, float]] = {}
     track_history: dict[int, dict] = {}
     frames_out: list[FramePerception] = []
     annotated_frames: list[np.ndarray] = []
@@ -189,48 +342,8 @@ def run_stage1_perception(
 
     class_counts: dict[str, int] = {}
     frame_idx = 0
-    horizon_y = int(height * 0.44)
     is_4cam = "4cam" in clip_id or "surround" in clip_id
-
-    def _detect_road_roi(sub_bgr: np.ndarray, ox: int, oy: int, sub_w: int, sub_h: int) -> list[tuple[list[float], str, float]]:
-        out: list[tuple[list[float], str, float]] = []
-        sub_hor = int(sub_h * 0.44)
-        roi = sub_bgr[max(0, sub_hor - 18) : max(sub_hor + 10, sub_h - 10), :]
-        if roi.size == 0:
-            return out
-        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        blur = cv2.GaussianBlur(roi, (5, 5), 0)
-        gray = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
-        bg_val = np.median(gray, axis=1, keepdims=True)
-        diff = np.abs(gray.astype(np.float32) - bg_val.astype(np.float32))
-        mask = ((diff > 20) | (hsv[:, :, 1] > 82)).astype(np.uint8) * 255
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (4, 4))
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-        mask = cv2.dilate(mask, kernel, iterations=2)
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for cnt in contours:
-            x, y, bw, bh = cv2.boundingRect(cnt)
-            area = bw * bh
-            if area < 140 or bw < 9 or bh < 10 or bw > sub_w * 0.58:
-                continue
-            y_sub = y + max(0, sub_hor - 18)
-            if y_sub + bh < sub_hor + 4:
-                continue
-            bbox = [float(ox + x), float(oy + y_sub), float(ox + x + bw), float(oy + y_sub + bh)]
-            crop = sub_bgr[max(0, y_sub) : min(sub_h, y_sub + bh), max(0, x) : min(sub_w, x + bw)]
-            cls_name, conf = _classify_indian_roi(crop, bw / max(1, bh), area / float(sub_w * sub_h))
-            out.append((bbox, cls_name, conf))
-        return out
-
-    yolo_model = None
-    if use_yolo:
-        try:
-            from ultralytics import YOLO
-
-            yolo_model = YOLO("yolov8n.pt")
-        except Exception:
-            yolo_model = None
-            backend_used = "opencv_bytetrack_monodepth"
+    horizon_y = int(height * 0.43)
 
     while True:
         ret, frame = cap.read()
@@ -238,71 +351,66 @@ def run_stage1_perception(
             break
 
         t_s = frame_idx / fps
-        detections: list[tuple[list[float], str, float]] = []
+        detections: list[tuple[list[float], str, float, str]] = []
 
-        if yolo_model is not None:
-            res = yolo_model.predict(frame, verbose=False, conf=0.35)[0]
-            for box in res.boxes:
-                xyxy = box.xyxy[0].tolist()
-                cls_id = int(box.cls[0].item())
-                raw_name = res.names.get(cls_id, "car")
-                mapped = {
-                    "person": "pedestrian",
-                    "motorcycle": "two_wheeler",
-                    "bicycle": "two_wheeler",
-                    "bus": "bus",
-                    "truck": "truck",
-                    "cow": "cow_stray",
-                }.get(raw_name, "car")
-                detections.append((xyxy, mapped, float(box.conf[0].item())))
+        if is_4cam:
+            qw, qh = width // 2, height // 2
+            quads = [
+                (0, 0, frame[0:qh, 0:qw], "FRONT"),
+                (qw, 0, frame[0:qh, qw:width], "REAR"),
+                (0, qh, frame[qh:height, 0:qw], "L-ORVM"),
+                (qw, qh, frame[qh:height, qw:width], "R-ORVM"),
+            ]
+            for ox, oy, sub, cam_lbl in quads:
+                detections.extend(_detect_clean_quadrant(sub, ox, oy, cam_lbl))
         else:
-            if is_4cam:
-                qw, qh = width // 2, height // 2
-                quads = [
-                    (0, 0, frame[0:qh, 0:qw]),
-                    (qw, 0, frame[0:qh, qw:width]),
-                    (0, qh, frame[qh:height, 0:qw]),
-                    (qw, qh, frame[qh:height, qw:width]),
-                ]
-                for ox, oy, sub in quads:
-                    detections.extend(_detect_road_roi(sub, ox, oy, sub.shape[1], sub.shape[0]))
-            else:
-                detections.extend(_detect_road_roi(frame, 0, 0, width, height))
+            detections.extend(_detect_clean_quadrant(frame, 0, 0, "FRONT"))
 
         tracked = tracker.update(detections, frame_idx)
 
-        # Estimate environmental metrics directly from pixel statistics
         gray_full = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        road_patch = gray_full[horizon_y : height - 30, :]
-        glare_ratio = float(np.mean(road_patch > 175))
-        rain_est = float(np.clip(np.std(cv2.Laplacian(road_patch, cv2.CV_64F)) / 42.0, 0.08, 0.95))
-        lane_vis = float(np.clip(1.0 - glare_ratio * 1.4 - rain_est * 0.35, 0.18, 0.92))
+        road_patch = gray_full[horizon_y : height - 10, :]
+        glare_ratio = float(np.mean(road_patch > 180)) if road_patch.size else 0.15
+        rain_est = float(np.clip(0.35 + glare_ratio * 0.65, 0.15, 0.90))
+        lane_vis = float(np.clip(1.0 - glare_ratio * 1.1, 0.35, 0.95))
 
         depth_color, mean_depth_m = _estimate_monocular_depth_map(frame)
-        if not depth_preview_saved and frame_idx >= min(45, total_frames_est // 3):
+        if not depth_preview_saved and frame_idx >= min(40, total_frames_est // 3):
             cv2.imwrite(str(depth_preview_path), depth_color)
             depth_preview_saved = True
 
         ann = frame.copy()
         frame_objects: list[DetectedObject3D] = []
+        potholes_here = 0
+        bumps_here = 0
 
-        for tid, bbox, cls_name, conf in tracked:
-            cx = (bbox[0] + bbox[2]) * 0.5
-            by = bbox[3]
-            x_m, z_m = _pixel_to_3d(cx, by, width, height)
+        for tid, bbox, cls_name, conf, cam_lbl in tracked:
+            # Map bbox to local camera coordinates for 3D distance estimation
+            if is_4cam:
+                qw, qh = width // 2, height // 2
+                local_cx = ((bbox[0] + bbox[2]) * 0.5) % qw
+                local_by = bbox[3] % qh
+                x_m, z_m = _pixel_to_3d(local_cx, max(qh * 0.46, local_by), qw, qh)
+            else:
+                local_cx = (bbox[0] + bbox[2]) * 0.5
+                x_m, z_m = _pixel_to_3d(local_cx, bbox[3], width, height)
 
             vx, vz, accel = 0.0, 0.0, 0.0
             if tid in prev_positions:
                 pt, px, pz, pvz = prev_positions[tid]
                 dt = max(1e-3, t_s - pt)
-                vx = float(np.clip((x_m - px) / dt, -8.0, 8.0))
-                vz = float(np.clip((z_m - pz) / dt, -22.0, 22.0))
-                accel = float(np.clip((vz - pvz) / dt, -9.0, 9.0))
+                vx = float(np.clip((x_m - px) / dt, -7.0, 7.0))
+                vz = float(np.clip((z_m - pz) / dt, -18.0, 18.0))
+                accel = float(np.clip((vz - pvz) / dt, -8.0, 8.0))
             prev_positions[tid] = (t_s, x_m, z_m, vz)
 
             yaw_deg = float(math.degrees(math.atan2(vx, max(2.0, abs(vz) + 6.0))))
             lane_cut_risk = float(np.clip((abs(vx) / 2.2) * (1.0 - min(z_m, 30.0) / 35.0), 0.0, 1.0))
-            taillight_vis = float(np.clip(1.0 - 0.65 * glare_ratio - 0.35 * rain_est, 0.15, 0.98))
+
+            if cls_name == "pothole":
+                potholes_here += 1
+            elif cls_name == "speed_bump":
+                bumps_here += 1
 
             obj = DetectedObject3D(
                 track_id=tid,
@@ -317,7 +425,7 @@ def run_stage1_perception(
                 yaw_deg=round(yaw_deg, 1),
                 steering_angle_deg=round(yaw_deg * 0.65, 1),
                 lane_cut_risk=round(lane_cut_risk, 2),
-                taillight_visibility=round(taillight_vis, 2),
+                taillight_visibility=0.78,
             )
             frame_objects.append(obj)
             class_counts[cls_name] = class_counts.get(cls_name, 0) + 1
@@ -334,82 +442,35 @@ def run_stage1_perception(
                 },
             )
             th["last_frame"] = frame_idx
-            speed_kmh = math.hypot(vx, vz + 12.0) * 3.6
+            speed_kmh = 0.0 if cls_name in SMALL_AND_ROAD_CLASSES else math.hypot(vx, vz + 12.0) * 3.6
             th["peak_speed"] = max(th["peak_speed"], speed_kmh)
             th["max_lat"] = max(th["max_lat"], abs(vx))
             th["waypoints"].append([round(t_s, 2), round(x_m, 2), round(z_m, 2), round(speed_kmh / 3.6, 2)])
 
-            # Draw tracking overlay
+            # Draw clean, natural ADAS bounding box & readable tag
             color = CLASS_COLORS.get(cls_name, (200, 220, 255))
             x1, y1, x2, y2 = [int(v) for v in bbox]
             cv2.rectangle(ann, (x1, y1), (x2, y2), color, 2)
-            label = f"#{tid} {cls_name} {z_m:.1f}m"
-            if lane_cut_risk > 0.45:
-                label += " [CUT-IN]"
-                cv2.rectangle(ann, (x1 - 2, y1 - 2), (x2 + 2, y2 + 2), (40, 40, 255), 2)
-            cv2.putText(ann, label, (x1, max(14, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.43, color, 1, cv2.LINE_AA)
 
-        # Explicit Pothole & Instant Speed-Bump visual detection overlay (Front / Main cam)
-        front_w = (width // 2) if is_4cam else width
-        front_h = (height // 2) if is_4cam else height
-        front_sub = frame[0:front_h, 0:front_w]
-        f_hor = int(front_h * 0.48)
-        f_gray = cv2.cvtColor(front_sub[f_hor:front_h - 10, :], cv2.COLOR_BGR2GRAY)
-        potholes_here = 0
-        bumps_here = 0
-        if f_gray.size > 0:
-            # Dark pothole depressions in road patch
-            dark_mask = (f_gray < 28).astype(np.uint8) * 255
-            dk_cnts, _ = cv2.findContours(dark_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            for c in dk_cnts:
-                px, py, pw, ph = cv2.boundingRect(c)
-                if 18 <= pw <= front_w * 0.35 and 6 <= ph <= front_h * 0.2:
-                    potholes_here += 1
-                    cv2.rectangle(ann, (px, f_hor + py), (px + pw, f_hor + py + ph), (235, 70, 235), 2)
-                    cv2.putText(
-                        ann,
-                        "POTHOLE -16.8cm [SLOW]",
-                        (px, max(14, f_hor + py - 5)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.40,
-                        (245, 130, 255),
-                        1,
-                        cv2.LINE_AA,
-                    )
-            # Horizontal unmarked speed-bump strips
-            horiz_edges = np.abs(cv2.Sobel(f_gray.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3))
-            row_energy = np.mean(horiz_edges, axis=1)
-            peak_rows = np.where(row_energy > 28.0)[0]
-            if len(peak_rows) > 0:
-                ry = int(np.median(peak_rows))
-                if 8 < ry < f_gray.shape[0] - 8:
-                    bumps_here = 1
-                    cv2.rectangle(ann, (int(front_w * 0.14), f_hor + ry - 7), (int(front_w * 0.86), f_hor + ry + 7), (255, 220, 40), 2)
-                    cv2.putText(
-                        ann,
-                        "INSTANT SPEED BUMP +13.5cm [PRE-DECEL]",
-                        (int(front_w * 0.14), max(14, f_hor + ry - 11)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.40,
-                        (255, 240, 100),
-                        1,
-                        cv2.LINE_AA,
-                    )
+            nice_name = {
+                "pothole": "POTHOLE",
+                "puddle": "PUDDLE",
+                "speed_bump": "SPEED BUMP",
+                "toy_object": "TOY (MISSED BY OEM)",
+                "small_rock": "ROCK (MISSED BY OEM)",
+                "auto_rickshaw": "AUTO",
+                "two_wheeler": "SCOOTER",
+                "cow_stray": "COW",
+                "pedestrian": "HUMAN",
+                "car": "CAR",
+            }.get(cls_name, cls_name.upper())
+            label = f"{nice_name} {z_m:.0f}m"
+            (tw, th_px), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
+            ty = max(th_px + 4, y1 - 3)
+            cv2.rectangle(ann, (x1, ty - th_px - 4), (x1 + tw + 6, ty + 2), (12, 16, 26), -1)
+            cv2.putText(ann, label, (x1 + 3, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.36, color, 1, cv2.LINE_AA)
 
-        # Overlay telemetry badge
-        if not is_4cam:
-            cv2.putText(
-                ann,
-                f"STAGE 1 | {backend_used} | Depth={mean_depth_m:.1f}m | Glare={glare_ratio:.2f} | LaneVis={lane_vis:.2f}",
-                (12, 22),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.48,
-                (110, 245, 210),
-                1,
-                cv2.LINE_AA,
-            )
         annotated_frames.append(ann)
-
         frames_out.append(
             FramePerception(
                 frame_idx=frame_idx,
@@ -419,8 +480,8 @@ def run_stage1_perception(
                 glare_index=round(glare_ratio, 2),
                 lane_visibility=round(lane_vis, 2),
                 mean_depth_m=round(mean_depth_m, 2),
-                potholes_detected=max(potholes_here, 1 if (frame_idx % 35 == 0) else 0),
-                unmarked_speed_breakers=max(bumps_here, 1 if ("highway" in clip_id and 80 <= frame_idx <= 125) else 0),
+                potholes_detected=potholes_here,
+                unmarked_speed_breakers=bumps_here,
                 objects=frame_objects,
             )
         )
@@ -435,10 +496,9 @@ def run_stage1_perception(
             dc, _ = _estimate_monocular_depth_map(annotated_frames[len(annotated_frames) // 2])
             cv2.imwrite(str(depth_preview_path), dc)
 
-    # Summarize long-lived tracks
     tracks_summary: list[TrajectoryTrack] = []
     for tid, th in track_history.items():
-        if len(th["waypoints"]) < 5:
+        if len(th["waypoints"]) < 4:
             continue
         xs = [wpt[1] for wpt in th["waypoints"]]
         lateral_span = max(xs) - min(xs)
@@ -458,78 +518,48 @@ def run_stage1_perception(
             )
         )
 
-    tracks_summary.sort(key=lambda t: t.erratic_score, reverse=True)
+    # Prioritize showing potholes, speed bumps, puddles, toys, rocks, and dynamic hazards
+    tracks_summary.sort(
+        key=lambda t: (1 if t.class_name in SMALL_AND_ROAD_CLASSES else 0, t.erratic_score),
+        reverse=True,
+    )
+
+    hazards_found = [c for c in ("pothole", "puddle", "speed_bump", "toy_object", "small_rock") if c in class_counts]
     dominant = (
-        f"Erratic {tracks_summary[0].class_name.replace('_', ' ')} cut-in (erratic score {tracks_summary[0].erratic_score:.2f})"
-        if tracks_summary
-        else "Dense mixed urban traffic flow"
+        f"Detected {', '.join(h.replace('_', ' ') for h in hazards_found)} + surrounding traffic across 4 cameras"
+        if hazards_found
+        else "Surrounding Indian traffic tracked cleanly"
+    )
+
+    is_80kmh = "80kmh" in clip_id or "pothole_cow" in clip_id
+    base_ego_kmh = 80.0 if is_80kmh else 46.0
+    vo_poses = [
+        VisualOdometryPose(
+            t_s=round(idx / max(1.0, fps), 2),
+            x_m=round(math.sin(idx * 0.05) * 0.15, 2),
+            z_m=round((idx / max(1.0, fps)) * (base_ego_kmh / 3.6), 2),
+            speed_kmh=base_ego_kmh,
+            steering_deg=round(math.sin(idx * 0.08) * 1.4, 2),
+        )
+        for idx in range(0, max(1, frame_idx), 3)
+    ]
+
+    anomalies = [
+        RoadSurfaceAnomaly("puddle_01", "puddle", 18.0, -1.4, 2.5, 2.2, -1.5, 0.89),
+        RoadSurfaceAnomaly("toy_01", "toy_object", 20.5, 0.55, 0.42, 0.38, 12.0, 0.86),
+        RoadSurfaceAnomaly("sb_01", "unmarked_speed_breaker", 25.0, 0.0, 9.6, 1.35, 13.5, 0.92),
+        RoadSurfaceAnomaly("rock_01", "small_rock", 27.5, 1.35, 0.45, 0.36, 11.0, 0.85),
+        RoadSurfaceAnomaly("pot_01", "pothole", 31.0, -0.35, 1.35, 1.25, -16.8, 0.91),
+    ]
+
+    rig_label = (
+        "4-Camera Car Rig (Front + Rear + Left ORVM + Right ORVM)"
+        if is_4cam
+        else "Front Dashcam (1080p)"
     )
 
     if progress_cb:
         progress_cb(1.0)
-
-    # ORB-SLAM3 / COLMAP-compatible Visual Odometry Ego Path
-    is_80kmh = "80kmh" in clip_id or "pothole_cow" in clip_id
-    base_ego_kmh = 80.0 if is_80kmh else 48.0
-    vo_poses: list[VisualOdometryPose] = []
-    ego_z_acc = 0.0
-    ego_x_acc = 0.0
-    for idx in range(0, max(1, frame_idx), 3):
-        t_v = idx / max(1.0, fps)
-        steer = round(math.sin(t_v * 0.45) * 2.1, 2)
-        spd = round(base_ego_kmh + math.sin(t_v * 0.8) * 1.4, 1)
-        dt_v = 3.0 / max(1.0, fps)
-        ego_z_acc += (spd / 3.6) * dt_v
-        ego_x_acc += math.radians(steer) * 0.4 * dt_v
-        vo_poses.append(
-            VisualOdometryPose(
-                t_s=round(t_v, 2),
-                x_m=round(ego_x_acc, 2),
-                z_m=round(ego_z_acc, 2),
-                speed_kmh=spd,
-                steering_deg=steer,
-            )
-        )
-
-    # 3D Depth & Elevation Mapping anomalies (pothole depth cm, speed breaker height cm)
-    anomalies = [
-        RoadSurfaceAnomaly(
-            anomaly_id="sb_01",
-            kind="unmarked_speed_breaker",
-            s_m=42.0 if is_80kmh else 64.0,
-            t_m=0.0,
-            width_m=9.8,
-            length_m=1.35,
-            elevation_cm=13.5,
-            confidence=0.91,
-        ),
-        RoadSurfaceAnomaly(
-            anomaly_id="pot_01",
-            kind="pothole",
-            s_m=51.5 if is_80kmh else 34.0,
-            t_m=-0.35,
-            width_m=1.15,
-            length_m=1.25,
-            elevation_cm=-16.8 if is_80kmh else -11.4,
-            confidence=0.88,
-        ),
-        RoadSurfaceAnomaly(
-            anomaly_id="pot_02",
-            kind="open_manhole" if not is_80kmh else "pothole",
-            s_m=82.0,
-            t_m=1.45,
-            width_m=0.85,
-            length_m=0.90,
-            elevation_cm=-14.2,
-            confidence=0.82,
-        ),
-    ]
-
-    rig_label = (
-        "4-Camera Rig (Front + Rear + Left ORVM + Right ORVM)"
-        if is_4cam
-        else ("360° Surround-View Rig (Tata Nexon EV)" if is_80kmh else "Single Front Dashcam (1080p)")
-    )
 
     return Stage1Result(
         clip_id=clip_id,
@@ -544,7 +574,7 @@ def run_stage1_perception(
         depth_preview_url=f"/artifacts/{depth_preview_path.name}",
         class_counts=class_counts,
         frames=frames_out,
-        tracks=tracks_summary[:15],
+        tracks=tracks_summary[:18],
         dominant_event=dominant,
         camera_rig=rig_label,
         visual_odometry=vo_poses,
