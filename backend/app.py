@@ -79,6 +79,8 @@ def _execute_pipeline_sync(job_id: str, params: dict[str, Any]) -> None:
             job["stage_progress"] = round(p, 2)
 
         s1_res = run_stage1_perception(clip_path, clip_id, ARTIFACTS_DIR, progress_cb=s1_cb)
+        if s1_res.raw_video_url:
+            job["raw_clip_url"] = s1_res.raw_video_url
         job["stage1"] = s1_res.to_dict()
         job["logs"].append(
             f"[Stage 1] Extracted {len(s1_res.tracks)} 3D trajectories ({s1_res.backend_used}). Dominant: {s1_res.dominant_event}"

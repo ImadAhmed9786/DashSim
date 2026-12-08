@@ -117,6 +117,7 @@ class Stage1Result:
     frames: list[FramePerception]
     tracks: list[TrajectoryTrack]
     dominant_event: str
+    raw_video_url: str | None = None
     camera_rig: str = "Front Dashcam (1080p)"
     visual_odometry: list[VisualOdometryPose] = field(default_factory=list)
     surface_anomalies: list[RoadSurfaceAnomaly] = field(default_factory=list)

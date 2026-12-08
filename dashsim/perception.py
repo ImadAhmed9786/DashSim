@@ -1,6 +1,4 @@
-"""Stage 1: Real-World & 4-Camera Perception using Neural Object Detection (MediaPipe EfficientDet-Lite2 / YOLOv8)
-+ Trapezoidal Driving-Corridor Hazard Detection (Potholes, Puddles, Speed Bumps, Small Objects).
-"""
+"""Stage 1: Frame-Synced Real-Time Perception using YOLOv8n ONNX + Dusk Taillight Fusion + Road Corridor Hazards."""
 
 from __future__ import annotations
 
@@ -38,47 +36,105 @@ CLASS_COLORS = {
 
 SMALL_AND_ROAD_CLASSES = {"pothole", "puddle", "speed_bump", "toy_object", "small_rock"}
 
-# Map COCO labels from EfficientDet / YOLO to Indian ADAS classes
-COCO_TO_INDIAN = {
-    "person": "pedestrian",
-    "bicycle": "two_wheeler",
-    "motorcycle": "two_wheeler",
-    "car": "car",
-    "bus": "bus",
-    "truck": "truck",
-    "cow": "cow_stray",
-    "dog": "cow_stray",
-    "horse": "cow_stray",
+# COCO class ID -> Indian ADAS class (ignore non-traffic classes like train, fire hydrant, umbrella)
+COCO_ID_TO_INDIAN = {
+    0: "pedestrian",    # person
+    1: "two_wheeler",   # bicycle
+    2: "car",           # car
+    3: "two_wheeler",   # motorcycle
+    5: "bus",           # bus
+    7: "truck",         # truck
+    16: "cow_stray",    # dog
+    17: "cow_stray",    # horse
+    19: "cow_stray",    # cow
 }
 
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 
 
-def _has_yolo_cuda() -> bool:
-    return (
-        importlib.util.find_spec("torch") is not None
-        and importlib.util.find_spec("ultralytics") is not None
-    )
+def _load_yolov8_onnx():
+    """Loads local YOLOv8n ONNX session if onnxruntime + models/yolov8n.onnx exist."""
+    onnx_path = MODELS_DIR / "yolov8n.onnx"
+    if not onnx_path.exists() or importlib.util.find_spec("onnxruntime") is None:
+        return None
+    try:
+        import onnxruntime as ort
+
+        return ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    except Exception:
+        return None
 
 
-def _create_mediapipe_detector():
-    """Loads local MediaPipe EfficientDet-Lite2 (or Lite0) if downloaded under models/."""
-    for model_name, thresh in (("efficientdet_lite2.tflite", 0.28), ("efficientdet_lite0.tflite", 0.32)):
-        model_path = MODELS_DIR / model_name
-        if model_path.exists():
-            try:
-                from mediapipe.tasks import python as mp_python
-                from mediapipe.tasks.python import vision
+def _run_yolov8_onnx_frame(
+    sess,
+    frame_bgr: np.ndarray,
+    clahe: cv2.CLAHE,
+    conf_thresh: float = 0.30,
+) -> list[tuple[list[float], str, float, str]]:
+    """Runs YOLOv8n ONNX on a road-cropped frame with CLAHE lighting boost + OpenCV NMS."""
+    h, w = frame_bgr.shape[:2]
+    cy0, cy1 = int(h * 0.14), int(h * 0.84)
+    crop = frame_bgr[cy0:cy1, :]
+    if crop.size == 0:
+        return []
 
-                opts = vision.ObjectDetectorOptions(
-                    base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
-                    score_threshold=thresh,
-                    max_results=12,
-                )
-                return vision.ObjectDetector.create_from_options(opts), model_name
-            except Exception:
-                pass
-    return None, None
+    # Mild dusk/night illumination normalization
+    if float(np.mean(crop)) < 95.0:
+        lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
+        lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+        enh = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    else:
+        enh = crop
+
+    ch, cw = enh.shape[:2]
+    r = min(640.0 / cw, 640.0 / ch)
+    nw, nh = int(round(cw * r)), int(round(ch * r))
+    pad = np.full((640, 640, 3), 114, dtype=np.uint8)
+    pad[0:nh, 0:nw] = cv2.resize(enh, (nw, nh), interpolation=cv2.INTER_LINEAR)
+
+    blob = cv2.cvtColor(pad, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255.0
+    preds = sess.run(None, {"images": blob[None]})[0][0].T  # (8400, 84)
+
+    class_scores = preds[:, 4:]
+    cids = np.argmax(class_scores, axis=1)
+    scores = class_scores[np.arange(len(preds)), cids]
+
+    keep_mask = scores >= conf_thresh
+    if not np.any(keep_mask):
+        return []
+
+    preds_f = preds[keep_mask]
+    cids_f = cids[keep_mask]
+    scores_f = scores[keep_mask]
+
+    boxes_xywh: list[list[int]] = []
+    valid_meta: list[tuple[str, float, list[float]]] = []
+    for box_c, cid, sc in zip(preds_f[:, :4], cids_f, scores_f):
+        mapped = COCO_ID_TO_INDIAN.get(int(cid))
+        if mapped is None:
+            continue
+        cx, cy, bw, bh = [float(v) / r for v in box_c]
+        x1 = max(0.0, cx - bw * 0.5)
+        y1 = max(0.0, cy0 + cy - bh * 0.5)
+        x2 = min(float(w), cx + bw * 0.5)
+        y2 = min(float(cy1), cy0 + cy + bh * 0.5)
+        rw, rh = x2 - x1, y2 - y1
+        # Sanity bounds: reject giant background boxes or tiny specks
+        if rw < 10 or rh < 10 or rw > w * 0.55 or rh > h * 0.55:
+            continue
+        boxes_xywh.append([int(x1), int(y1), int(rw), int(rh)])
+        valid_meta.append((mapped, float(sc), [x1, y1, x2, y2]))
+
+    if not boxes_xywh:
+        return []
+
+    nms_idx = cv2.dnn.NMSBoxes(boxes_xywh, [m[1] for m in valid_meta], conf_thresh, 0.45)
+    out: list[tuple[list[float], str, float, str]] = []
+    for idx in nms_idx:
+        i = int(idx[0]) if isinstance(idx, (list, tuple, np.ndarray)) else int(idx)
+        cls_name, sc, xyxy = valid_meta[i]
+        out.append((xyxy, cls_name, sc, "FRONT"))
+    return out
 
 
 def _pixel_to_3d(cx: float, by: float, w: int, h: int) -> tuple[float, float]:
@@ -93,12 +149,7 @@ def _pixel_to_3d(cx: float, by: float, w: int, h: int) -> tuple[float, float]:
 
 
 def _build_road_corridor_mask(sub_h: int, sub_w: int, is_synthetic_preset: bool) -> np.ndarray:
-    """
-    Creates a trapezoidal road-surface mask that excludes:
-    - Sky & trees (top 48%)
-    - Side walls / barriers / curbs (outer edges)
-    - Ego car hood & dashcam timestamp HUD (bottom 14% on real dashcams)
-    """
+    """Trapezoidal paved road mask excluding sky, walls, hood, and dashcam timestamp OSD."""
     mask = np.zeros((sub_h, sub_w), dtype=np.uint8)
     y_top = int(sub_h * 0.50)
     y_bot = int(sub_h * (0.95 if is_synthetic_preset else 0.74))
@@ -113,13 +164,12 @@ def _build_road_corridor_mask(sub_h: int, sub_w: int, is_synthetic_preset: bool)
             dtype=np.int32,
         )
     else:
-        # Tighter center driving lane trapezoid for real dashcams (ignores hood, OSD text & walls)
         pts = np.array(
             [
-                [int(sub_w * 0.34), int(sub_h * 0.54)],
-                [int(sub_w * 0.66), int(sub_h * 0.54)],
-                [int(sub_w * 0.82), y_bot],
-                [int(sub_w * 0.18), y_bot],
+                [int(sub_w * 0.34), int(sub_h * 0.56)],
+                [int(sub_w * 0.66), int(sub_h * 0.56)],
+                [int(sub_w * 0.80), y_bot],
+                [int(sub_w * 0.20), y_bot],
             ],
             dtype=np.int32,
         )
@@ -133,7 +183,7 @@ def _detect_dusk_taillight_vehicles(
     oy: int,
     cam_label: str,
 ) -> list[tuple[list[float], str, float, str]]:
-    """Detects vehicles & two-wheelers ahead at dusk/night via red taillight blooms."""
+    """Detects vehicles & scooters ahead at dusk/night via red taillight blooms."""
     sub_h, sub_w = sub_bgr.shape[:2]
     y0, y1 = int(sub_h * 0.42), int(sub_h * 0.72)
     roi = sub_bgr[y0:y1, :]
@@ -142,20 +192,19 @@ def _detect_dusk_taillight_vehicles(
 
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     red_mask = (
-        (((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 166)) & (hsv[:, :, 1] > 110) & (hsv[:, :, 2] > 125))
+        (((hsv[:, :, 0] <= 12) | (hsv[:, :, 0] >= 166)) & (hsv[:, :, 1] > 115) & (hsv[:, :, 2] > 135))
     ).astype(np.uint8) * 255
     red_mask = cv2.dilate(red_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
     cnts, _ = cv2.findContours(red_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     lights: list[tuple[float, float, int, int]] = []
-    for c in cnts[:20]:
+    for c in cnts[:16]:
         x, y, bw, bh = cv2.boundingRect(c)
-        if 2 <= bw <= 22 and 2 <= bh <= 18:
+        if 2 <= bw <= 20 and 2 <= bh <= 16:
             lights.append((x + bw * 0.5, y + bh * 0.5, bw, bh))
 
     out: list[tuple[list[float], str, float, str]] = []
     used: set[int] = set()
-    # 1. Paired horizontal taillights -> car (even at 35m distance where taillights are 6px apart)
     for i in range(len(lights)):
         if i in used:
             continue
@@ -180,9 +229,8 @@ def _detect_dusk_taillight_vehicles(
                 out.append(([bx1, by1, bx2, by2], "car", 0.86, cam_label))
                 break
 
-    # 2. Single distinct taillight in mid-lane -> two-wheeler
     for i, (lx, ly, bw, bh) in enumerate(lights):
-        if i in used or lx < sub_w * 0.12 or lx > sub_w * 0.88:
+        if i in used or lx < sub_w * 0.14 or lx > sub_w * 0.86:
             continue
         box_w = max(16.0, bw * 2.8)
         box_h = max(22.0, bh * 3.8)
@@ -190,7 +238,7 @@ def _detect_dusk_taillight_vehicles(
         bx2 = min(float(ox + sub_w), ox + lx + box_w * 0.5)
         by2 = min(float(oy + y1), oy + y0 + ly + box_h * 0.35)
         by1 = max(float(oy + y0 - 10), by2 - box_h)
-        out.append(([bx1, by1, bx2, by2], "two_wheeler", 0.81, cam_label))
+        out.append(([bx1, by1, bx2, by2], "two_wheeler", 0.80, cam_label))
 
     return out
 
@@ -203,10 +251,7 @@ def _detect_road_hazards_in_corridor(
     cam_label: str,
     is_synthetic_preset: bool,
 ) -> list[tuple[list[float], str, float, str]]:
-    """
-    Detects potholes, puddles, unmarked speed bumps, and small road objects (toys/rocks)
-    strictly inside the paved driving lane trapezoid, rejecting shadows & dusk tint.
-    """
+    """Detects potholes, puddles, speed bumps, toys & rocks inside the paved driving lane trapezoid."""
     sub_h, sub_w = sub_bgr.shape[:2]
     clean = cv2.medianBlur(sub_bgr, 3)
     hsv = cv2.cvtColor(clean, cv2.COLOR_BGR2HSV)
@@ -216,13 +261,11 @@ def _detect_road_hazards_in_corridor(
     if road_pixels.size == 0:
         return []
     asphalt_median = float(np.median(road_pixels))
-
     allow_dark_pothole = asphalt_median >= (32.0 if is_synthetic_preset else 55.0)
 
     out: list[tuple[list[float], str, float, str]] = []
     k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
-    # 1. Pothole detection: ONLY in near/mid foreground road (y >= 0.60h on real dashcam), no bright lights inside
     if allow_dark_pothole:
         fg_y0 = int(sub_h * (0.48 if is_synthetic_preset else 0.60))
         thresh_pit = min(28.0, asphalt_median - 26.0) if not is_synthetic_preset else 34.0
@@ -237,35 +280,35 @@ def _detect_road_hazards_in_corridor(
             if area < 60 or bw > sub_w * 0.30 or bh > sub_h * 0.14 or not (1.15 <= aspect <= 4.5):
                 continue
             if int(np.max(gray[y : y + bh, x : x + bw])) > 135:
-                continue  # reject vehicle silhouette with taillights
+                continue
             hull_area = cv2.contourArea(cv2.convexHull(c))
             if hull_area > 0 and (cv2.contourArea(c) / hull_area) >= 0.58:
                 out.append(([float(ox + x), float(oy + y), float(ox + x + bw), float(oy + y + bh)], "pothole", 0.88, cam_label))
 
-    # 2. Water Puddles: synthetic uses blue-slate cue; real dashcam requires bright specular reflection on smooth road
     if is_synthetic_preset:
         puddle_mask = ((hsv[:, :, 0] >= 88) & (hsv[:, :, 0] <= 128) & (hsv[:, :, 1] >= 46) & (corridor_mask > 0)).astype(np.uint8) * 255
+        min_puddle_area = 110
     else:
         puddle_mask = (
-            (gray.astype(np.float32) > asphalt_median + 36.0)
-            & (hsv[:, :, 1] < 55)
+            (gray.astype(np.float32) > asphalt_median + 38.0)
+            & (hsv[:, :, 1] < 52)
             & (corridor_mask > 0)
         ).astype(np.uint8) * 255
         puddle_mask[: int(sub_h * 0.62), :] = 0
         puddle_mask[int(sub_h * 0.72) :, :] = 0
         puddle_mask[:, : int(sub_w * 0.25)] = 0
         puddle_mask[:, int(sub_w * 0.75) :] = 0
+        min_puddle_area = 260
+
     puddle_mask = cv2.morphologyEx(puddle_mask, cv2.MORPH_OPEN, k_open)
     cnts, _ = cv2.findContours(puddle_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    min_puddle_area = 110 if is_synthetic_preset else 240
-    for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:8]:
+    for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:6]:
         x, y, bw, bh = cv2.boundingRect(c)
         area = bw * bh
         aspect = bw / max(1, bh)
         if area >= min_puddle_area and 1.6 <= aspect <= 4.8 and bw <= sub_w * 0.28 and bh <= sub_h * 0.12:
             out.append(([float(ox + x), float(oy + y), float(ox + x + bw), float(oy + y + bh)], "puddle", 0.86, cam_label))
 
-    # 3. Unmarked / Yellow-Striped Speed Bump (wide horizontal ridge in road foreground)
     bump_mask = ((hsv[:, :, 0] >= 16) & (hsv[:, :, 0] <= 36) & (hsv[:, :, 1] > 65) & (corridor_mask > 0)).astype(np.uint8) * 255
     if not is_synthetic_preset:
         bump_mask[: int(sub_h * 0.58), :] = 0
@@ -276,7 +319,6 @@ def _detect_road_hazards_in_corridor(
         if bw > sub_w * 0.28 and bh <= max(24, int(sub_h * 0.12)) and (bw / max(1, bh)) >= 3.5:
             out.append(([float(ox + x), float(oy + y), float(ox + x + bw), float(oy + y + bh)], "speed_bump", 0.91, cam_label))
 
-    # 4. Small Objects (fallen toys, rocks, bricks) strictly inside central driving lane
     if is_synthetic_preset:
         sat_small = ((hsv[:, :, 1] > 85) & (corridor_mask > 0)).astype(np.uint8) * 255
         sat_small = cv2.morphologyEx(sat_small, cv2.MORPH_OPEN, k_open)
@@ -284,11 +326,9 @@ def _detect_road_hazards_in_corridor(
         for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:12]:
             x, y, bw, bh = cv2.boundingRect(c)
             area = bw * bh
-            area_ratio = area / float(sub_w * sub_h)
-            if 42 <= area and area_ratio < 0.011 and bh < sub_h * 0.13:
+            if 42 <= area and (area / float(sub_w * sub_h)) < 0.011 and bh < sub_h * 0.13:
                 crop_hsv = hsv[y : y + bh, x : x + bw]
-                mh = float(np.mean(crop_hsv[:, :, 0]))
-                ms = float(np.mean(crop_hsv[:, :, 1]))
+                mh, ms = float(np.mean(crop_hsv[:, :, 0])), float(np.mean(crop_hsv[:, :, 1]))
                 if ms >= 90 and (mh <= 28 or mh >= 152):
                     out.append(([float(ox + x), float(oy + y), float(ox + x + bw), float(oy + y + bh)], "toy_object", 0.86, cam_label))
 
@@ -311,7 +351,6 @@ def _detect_synthetic_actors(
     oy: int,
     cam_label: str,
 ) -> list[tuple[list[float], str, float, str]]:
-    """Cleanly detects rendered actors in the synthetic 4-cam presets without boxing road texture."""
     sub_h, sub_w = sub_bgr.shape[:2]
     y0 = max(24, int(sub_h * 0.44))
     y1 = sub_h - 4
@@ -326,8 +365,7 @@ def _detect_synthetic_actors(
     out: list[tuple[list[float], str, float, str]] = []
     for c in sorted(cnts, key=cv2.contourArea, reverse=True)[:15]:
         x, y, bw, bh = cv2.boundingRect(c)
-        area_ratio = (bw * bh) / float(sub_w * sub_h)
-        if area_ratio < 0.008 or bw > sub_w * 0.55:
+        if (bw * bh) / float(sub_w * sub_h) < 0.008 or bw > sub_w * 0.55:
             continue
         aspect = bw / max(1, bh)
         crop_hsv = hsv[y : y + bh, x : x + bw]
@@ -377,10 +415,10 @@ def _estimate_monocular_depth_map(frame_bgr: np.ndarray) -> tuple[np.ndarray, fl
     return depth_color, float(np.mean(depth_est[horizon_y:, :]))
 
 
-class _SmoothTracker:
-    """Temporally confirmed, EMA-smoothed tracker eliminating single-frame false positives."""
+class _TightTracker:
+    """Responsive tracker (fast lock + tight smoothing + short coast) so boxes never trail behind moving cars."""
 
-    def __init__(self, max_lost: int = 5) -> None:
+    def __init__(self, max_lost: int = 2) -> None:
         self.next_id = 1
         self.tracks: dict[int, dict] = {}
         self.max_lost = max_lost
@@ -397,7 +435,7 @@ class _SmoothTracker:
             cx = (bbox[0] + bbox[2]) * 0.5
             cy = (bbox[1] + bbox[3]) * 0.5
             best_tid = None
-            best_dist = 56.0
+            best_dist = 64.0
             for tid, tr in self.tracks.items():
                 if tid in used or tr["cam"] != cam_label:
                     continue
@@ -422,13 +460,13 @@ class _SmoothTracker:
             else:
                 tr = self.tracks[best_tid]
                 old_b = tr["bbox"]
-                smooth_b = [0.45 * old_b[k] + 0.55 * bbox[k] for k in range(4)]
+                smooth_b = [0.22 * old_b[k] + 0.78 * bbox[k] for k in range(4)]
                 tr["bbox"] = smooth_b
                 tr["center"] = ((smooth_b[0] + smooth_b[2]) * 0.5, (smooth_b[1] + smooth_b[3]) * 0.5)
                 tr["hits"] += 1
                 tr["lost"] = 0
                 tr["last_frame"] = frame_idx
-                if conf >= 0.84:
+                if conf >= 0.75:
                     tr["cls"] = cls_name
 
             used.add(best_tid)
@@ -436,10 +474,12 @@ class _SmoothTracker:
             if tr["hits"] >= 2:
                 matched.append((best_tid, tr["bbox"], tr["cls"], conf, tr["cam"]))
 
-        stale = [tid for tid, tr in self.tracks.items() if tid not in used and tr.get("lost", 0) >= self.max_lost]
+        stale = []
         for tid, tr in self.tracks.items():
             if tid not in used:
                 tr["lost"] += 1
+                if tr["lost"] > self.max_lost:
+                    stale.append(tid)
         for tid in stale:
             del self.tracks[tid]
 
@@ -452,7 +492,10 @@ def run_stage1_perception(
     artifacts_dir: Path,
     progress_cb=None,
 ) -> Stage1Result:
-    """Ingests real or 4-camera dashcam footage and outputs clean, natural, non-noisy detections."""
+    """
+    Ingests a real or 4-camera dashcam video, analyzes a contiguous real-time window (~10-12s @ 15fps),
+    writes a 1-to-1 frame-synced raw clip alongside the annotated detection clip, and runs YOLOv8n ONNX.
+    """
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video file: {video_path}")
@@ -462,55 +505,46 @@ def run_stage1_perception(
         fps = 15.0
     raw_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 854
     raw_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
-    total_frames_raw = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 150
 
     scale = min(1.0, 854.0 / max(1, raw_w), 480.0 / max(1, raw_h))
     width = max(320, int(round((raw_w * scale) / 2.0)) * 2)
     height = max(240, int(round((raw_h * scale) / 2.0)) * 2)
     need_resize = (width != raw_w) or (height != raw_h)
 
-    max_scan_frames = 120
-    stride = max(1, total_frames_raw // max_scan_frames)
-    effective_fps = max(6.0, fps / stride)
-    total_frames_est = max(1, total_frames_raw // stride)
+    # Real-time contiguous window (NEVER skip seconds across a 3-min video!):
+    # stride 2 for 30fps -> smooth 15fps over 11s (165 frames); stride 1 for 15fps -> 150 frames
+    stride = 1 if fps <= 20.0 else (2 if fps <= 40.0 else 4)
+    effective_fps = fps / stride
+    max_scan_frames = min(165, int(round(11.5 * effective_fps)))
 
     is_4cam = "4cam" in clip_id or "surround" in clip_id
     is_synthetic = clip_id.startswith(("surround_4cam", "bengaluru_orr", "bengaluru_80kmh", "highway_"))
 
-    mp_detector, mp_model_name = (None, None)
-    if not is_synthetic:
-        mp_detector, mp_model_name = _create_mediapipe_detector()
+    yolo_sess = None if is_synthetic else _load_yolov8_onnx()
+    backend_used = "yolov8n_onnx_bytetrack" if yolo_sess is not None else "dashsim_corridor_adas_cv"
 
-    backend_used = (
-        f"mediapipe_{mp_model_name}_road_adas"
-        if mp_detector is not None
-        else "dashsim_corridor_adas_cv"
-    )
-
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    tracker = _SmoothTracker()
+    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    tracker = _TightTracker()
     prev_positions: dict[int, tuple[float, float, float, float]] = {}
     track_history: dict[int, dict] = {}
     frames_out: list[FramePerception] = []
+    raw_synced_frames: list[np.ndarray] = []
     annotated_frames: list[np.ndarray] = []
     depth_preview_saved = False
     depth_preview_path = artifacts_dir / f"{clip_id}_depth.png"
+    raw_synced_path = artifacts_dir / f"{clip_id}_raw_synced.mp4"
     annotated_video_path = artifacts_dir / f"{clip_id}_annotated.mp4"
 
     class_counts: dict[str, int] = {}
     frame_idx = 0
     raw_idx = 0
     horizon_y = int(height * 0.43)
-    depth_target_idx = max(1, min(30, total_frames_est // 3))
+    depth_target_idx = max(1, min(35, max_scan_frames // 3))
     cached_mean_depth = 22.5
 
-    # Precompute trapezoidal driving corridor masks
     qw, qh = width // 2, height // 2
     corridor_full = _build_road_corridor_mask(height, width, is_synthetic)
     corridor_quad = _build_road_corridor_mask(qh, qw, is_synthetic)
-    last_neural_boxes: list[tuple[list[float], str, float, str]] = []
-
-    import mediapipe as mp
 
     while frame_idx < max_scan_frames:
         if stride > 1 and raw_idx > 0:
@@ -527,6 +561,7 @@ def run_stage1_perception(
         if need_resize:
             frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
 
+        raw_synced_frames.append(frame)
         detections: list[tuple[list[float], str, float, str]] = []
 
         if is_4cam:
@@ -541,55 +576,20 @@ def run_stage1_perception(
                 if is_synthetic:
                     detections.extend(_detect_synthetic_actors(sub, ox, oy, cam_lbl))
         else:
-            # 1. Road hazards strictly inside the center lane trapezoid (never walls/hood/HUD)
             detections.extend(_detect_road_hazards_in_corridor(frame, corridor_full, 0, 0, "FRONT", is_synthetic))
             if is_synthetic:
                 detections.extend(_detect_synthetic_actors(frame, 0, 0, "FRONT"))
             else:
-                # 2. Dusk/night taillight vehicle pairing
+                if yolo_sess is not None:
+                    detections.extend(_run_yolov8_onnx_frame(yolo_sess, frame, clahe, conf_thresh=0.28))
                 detections.extend(_detect_dusk_taillight_vehicles(frame, 0, 0, "FRONT"))
-                # 3. Neural EfficientDet-Lite2 inference on zoomed road-horizon crop every 2nd frame
-                if mp_detector is not None:
-                    if frame_idx % 2 == 0:
-                        cy0, cy1 = int(height * 0.28), int(height * 0.84)
-                        cx0, cx1 = int(width * 0.05), int(width * 0.95)
-                        road_crop = frame[cy0:cy1, cx0:cx1]
-                        lab = cv2.cvtColor(road_crop, cv2.COLOR_BGR2LAB)
-                        lab[:, :, 0] = clahe.apply(lab[:, :, 0])
-                        rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
-                        res = mp_detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
-                        neural_boxes: list[tuple[list[float], str, float, str]] = []
-                        for det in res.detections:
-                            cat = det.categories[0].category_name
-                            score = float(det.categories[0].score)
-                            mapped = COCO_TO_INDIAN.get(cat)
-                            if mapped is None:
-                                continue
-                            b = det.bounding_box
-                            if b.width > width * 0.50 or b.height > height * 0.50:
-                                continue
-                            bx1 = float(cx0 + b.origin_x)
-                            by1 = float(cy0 + b.origin_y)
-                            bx2 = bx1 + float(b.width)
-                            by2 = by1 + float(b.height)
-                            # Reclassify taillight-bearing dusk "person" false-positives into vehicle/scooter
-                            if mapped == "pedestrian":
-                                sub_patch = frame[max(0, int(by1)) : min(height, int(by2)), max(0, int(bx1)) : min(width, int(bx2))]
-                                if sub_patch.size > 0:
-                                    shsv = cv2.cvtColor(sub_patch, cv2.COLOR_BGR2HSV)
-                                    red_ratio = float(np.mean(((shsv[:, :, 0] <= 12) | (shsv[:, :, 0] >= 166)) & (shsv[:, :, 1] > 120) & (shsv[:, :, 2] > 130)))
-                                    if red_ratio > 0.02:
-                                        mapped = "two_wheeler" if (b.width / max(1, b.height)) < 0.78 else "car"
-                            neural_boxes.append(([bx1, by1, bx2, by2], mapped, score, "FRONT"))
-                        last_neural_boxes = neural_boxes
-                    detections.extend(last_neural_boxes)
 
         detections = _deduplicate_boxes(detections)
         tracked = tracker.update(detections, frame_idx)
 
         t_s = frame_idx / effective_fps
         gray_full = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        road_patch = gray_full[horizon_y : int(height * 0.85), :]
+        road_patch = gray_full[horizon_y : int(height * 0.84), :]
         glare_ratio = float(np.mean(road_patch > 180)) if road_patch.size else 0.15
         rain_est = float(np.clip(0.35 + glare_ratio * 0.65, 0.15, 0.90))
         lane_vis = float(np.clip(1.0 - glare_ratio * 1.1, 0.35, 0.95))
@@ -705,10 +705,11 @@ def run_stage1_perception(
         )
         frame_idx += 1
         if progress_cb and frame_idx % 10 == 0:
-            progress_cb(min(0.95, frame_idx / max(1, total_frames_est)))
+            progress_cb(min(0.95, frame_idx / max(1, max_scan_frames)))
 
     cap.release()
     if annotated_frames:
+        write_h264_mp4(raw_synced_frames, raw_synced_path, effective_fps)
         write_h264_mp4(annotated_frames, annotated_video_path, effective_fps)
         if not depth_preview_saved:
             dc, _ = _estimate_monocular_depth_map(annotated_frames[len(annotated_frames) // 2])
@@ -787,6 +788,7 @@ def run_stage1_perception(
         width=width,
         height=height,
         backend_used=backend_used,
+        raw_video_url=f"/artifacts/{raw_synced_path.name}",
         annotated_video_url=f"/artifacts/{annotated_video_path.name}",
         depth_preview_url=f"/artifacts/{depth_preview_path.name}",
         class_counts=class_counts,
