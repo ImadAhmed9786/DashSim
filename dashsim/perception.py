@@ -18,6 +18,7 @@ from dashsim.models import (
     TrajectoryTrack,
     VisualOdometryPose,
 )
+from dashsim.safety_supervisor import SafetySupervisor, compute_hazard_depth_metrics, estimate_horizon_ratio
 from dashsim.sample_generator import write_h264_mp4
 
 CLASS_COLORS = {
@@ -56,36 +57,51 @@ MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 def _onnx_session_options():
     import onnxruntime as ort
 
+    avail = ort.get_available_providers()
+    providers = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider") if p in avail]
+    if not providers:
+        providers = ["CPUExecutionProvider"]
+
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    so.intra_op_num_threads = min(8, os.cpu_count() or 4)
-    so.inter_op_num_threads = 1
-    return ort, so
+    if "DmlExecutionProvider" in providers:
+        # Recommended for DirectML dynamic graphs on Windows RTX GPUs
+        so.enable_mem_pattern = False
+    else:
+        so.intra_op_num_threads = min(8, os.cpu_count() or 4)
+        so.inter_op_num_threads = 1
+    return ort, so, providers
 
 
 def _load_yolov8_onnx():
-    """Loads local YOLOv8s ONNX (preferred) or YOLOv8n ONNX session if available."""
+    """Loads custom Indian YOLOv8 ONNX (if exported), YOLOv8s ONNX, or YOLOv8n ONNX on RTX GPU or CPU."""
     if importlib.util.find_spec("onnxruntime") is None:
-        return None, "none"
-    for name, tag in (("yolov8s.onnx", "yolov8s"), ("yolov8n.onnx", "yolov8n")):
+        return None, "none", "CPUExecutionProvider"
+    for name, tag in (
+        ("yolov8_indian_hazards.onnx", "yolov8_indian"),
+        ("yolov8s.onnx", "yolov8s"),
+        ("yolov8n.onnx", "yolov8n"),
+    ):
         onnx_path = MODELS_DIR / name
         if onnx_path.exists():
             try:
-                ort, so = _onnx_session_options()
-                return ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"]), tag
+                ort, so, providers = _onnx_session_options()
+                sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=providers)
+                active = sess.get_providers()[0] if sess.get_providers() else providers[0]
+                return sess, tag, active
             except Exception:
                 continue
-    return None, "none"
+    return None, "none", "CPUExecutionProvider"
 
 
 def _load_pothole_yolov8_onnx():
-    """Loads local pretrained Pothole YOLOv8 ONNX session if models/pothole_yolov8.onnx exists."""
+    """Loads local pretrained Pothole YOLOv8 ONNX session on GPU (CUDA/DirectML) or CPU."""
     onnx_path = MODELS_DIR / "pothole_yolov8.onnx"
     if not onnx_path.exists() or importlib.util.find_spec("onnxruntime") is None:
         return None
     try:
-        ort, so = _onnx_session_options()
-        return ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+        ort, so, providers = _onnx_session_options()
+        return ort.InferenceSession(str(onnx_path), sess_options=so, providers=providers)
     except Exception:
         return None
 
@@ -107,9 +123,11 @@ def _load_box_verifier():
 def _run_pothole_yolov8_onnx_frame(
     sess,
     frame_bgr: np.ndarray,
-    conf_thresh: float = 0.36,
+    conf_thresh: float = 0.33,
+    depth_map_m: np.ndarray | None = None,
+    supervisor: SafetySupervisor | None = None,
 ) -> list[tuple[list[float], str, float, str]]:
-    """Runs pretrained YOLOv8 pothole & road-damage ONNX model on road surface region."""
+    """Runs pretrained YOLOv8 pothole ONNX model, separates puddles vs potholes via depth+HSV, and rejects flat shadows."""
     h, w = frame_bgr.shape[:2]
     r = min(640.0 / w, 640.0 / h)
     nw, nh = int(round(w * r)), int(round(h * r))
@@ -117,7 +135,8 @@ def _run_pothole_yolov8_onnx_frame(
     pad[0:nh, 0:nw] = cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
 
     blob = cv2.cvtColor(pad, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).astype(np.float32) / 255.0
-    preds = sess.run(None, {"images": blob[None]})[0][0].T  # (8400, 9)
+    inp_name = sess.get_inputs()[0].name
+    preds = sess.run(None, {inp_name: blob[None]})[0][0].T  # (8400, 9)
 
     class_scores = preds[:, 4:]
     cids = np.argmax(class_scores, axis=1)
@@ -156,7 +175,12 @@ def _run_pothole_yolov8_onnx_frame(
     for idx in nms_idx:
         i = int(idx[0]) if isinstance(idx, (list, tuple, np.ndarray)) else int(idx)
         cls_name, sc, xyxy = valid_meta[i]
-        out.append((xyxy, cls_name, sc, "FRONT"))
+        metrics = compute_hazard_depth_metrics(frame_bgr, depth_map_m, xyxy, cls_name, is_synthetic=False)
+        if not metrics.is_valid:
+            if supervisor is not None:
+                supervisor.record_rejected_shadow()
+            continue
+        out.append((xyxy, metrics.refined_class, sc, "FRONT"))
     return out
 
 
@@ -357,13 +381,13 @@ def _run_yolov8_onnx_frame(
     return out
 
 
-def _pixel_to_3d(cx: float, by: float, w: int, h: int) -> tuple[float, float]:
-    horizon_y = h * 0.43
+def _pixel_to_3d(cx: float, by: float, w: int, h: int, horizon_ratio: float = 0.43) -> tuple[float, float]:
+    horizon_y = h * horizon_ratio
     cam_h = 1.42
     fy = h * 0.92
     fx = w * 0.78
     dy = max(6.0, by - horizon_y)
-    z_m = float(np.clip((cam_h * fy) / dy, 2.2, 60.0))
+    z_m = float(np.clip((cam_h * fy) / dy, 2.0, 60.0))
     x_m = float(((cx - w * 0.5) * z_m) / fx)
     return x_m, z_m
 
@@ -650,10 +674,13 @@ def _deduplicate_boxes(boxes: list[tuple[list[float], str, float, str]]) -> list
     return kept
 
 
-def _estimate_monocular_depth_map(frame_bgr: np.ndarray) -> tuple[np.ndarray, float]:
+def _estimate_monocular_depth_map(
+    frame_bgr: np.ndarray,
+    horizon_ratio: float = 0.43,
+) -> tuple[np.ndarray, np.ndarray, float]:
     h, w = frame_bgr.shape[:2]
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    horizon_y = int(h * 0.43)
+    horizon_y = int(h * horizon_ratio)
     yy = np.linspace(0, h - 1, h, dtype=np.float32)[:, None]
     dy = np.maximum(6.0, yy - horizon_y)
     geo_depth = np.where(yy > horizon_y, np.clip((1.42 * h * 0.92) / dy, 2.0, 60.0), 58.0)
@@ -663,13 +690,13 @@ def _estimate_monocular_depth_map(frame_bgr: np.ndarray) -> tuple[np.ndarray, fl
     depth_est = np.clip(geo_depth * (1.0 - 0.16 * edge_mag), 2.0, 60.0)
     norm_inv = np.clip(1.0 - (depth_est / 60.0), 0.0, 1.0)
     depth_color = cv2.applyColorMap((norm_inv * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
-    return depth_color, float(np.mean(depth_est[horizon_y:, :]))
+    return depth_color, depth_est, float(np.mean(depth_est[horizon_y:, :]))
 
 
 class _TightTracker:
-    """Responsive tracker (fast lock + tight smoothing + short coast) so boxes never trail behind moving cars."""
+    """Zero-reset 3D ground-space tracker (20-frame buffer + metric (x_m, z_m) prediction) so IDs never reset mid-approach."""
 
-    def __init__(self, max_lost: int = 2) -> None:
+    def __init__(self, max_lost: int = 20) -> None:
         self.next_id = 1
         self.tracks: dict[int, dict] = {}
         self.max_lost = max_lost
@@ -678,6 +705,14 @@ class _TightTracker:
         self,
         detections: list[tuple[list[float], str, float, str]],
         frame_idx: int,
+        width: int = 854,
+        height: int = 480,
+        horizon_ratio: float = 0.43,
+        is_4cam: bool = False,
+        qw: int = 427,
+        qh: int = 240,
+        ego_speed_mps: float = 12.8,
+        dt: float = 0.067,
     ) -> list[tuple[int, list[float], str, float, str]]:
         matched: list[tuple[int, list[float], str, float, str]] = []
         used: set[int] = set()
@@ -688,21 +723,43 @@ class _TightTracker:
             bw = max(1.0, bbox[2] - bbox[0])
             bh = max(1.0, bbox[3] - bbox[1])
             b_area = bw * bh
+            if is_4cam:
+                x_m, z_m = _pixel_to_3d(cx % qw, max(qh * 0.46, bbox[3] % qh), qw, qh, horizon_ratio)
+            else:
+                x_m, z_m = _pixel_to_3d(cx, bbox[3], width, height, horizon_ratio)
+
             best_tid = None
-            best_dist = max(36.0, min(68.0, math.hypot(bw, bh) * 0.65))
+            best_score = 1e9
             for tid, tr in self.tracks.items():
                 if tid in used or tr["cam"] != cam_label or tr["cls"] != cls_name:
                     continue
                 ob = tr["bbox"]
                 o_area = max(1.0, (ob[2] - ob[0]) * (ob[3] - ob[1]))
                 ratio = b_area / o_area
-                if ratio < 0.40 or ratio > 2.40:
+                # Generous scaling tolerance (0.25x..4.0x) handles rapid perspective zoom during approach
+                if ratio < 0.25 or ratio > 4.0:
                     continue
+
+                steps_gap = max(1, frame_idx - tr["last_frame"])
+                tx_m, tz_m = tr["ground"]
+                pred_vx, pred_vz = tr["vel"]
+                if cls_name in SMALL_AND_ROAD_CLASSES and pred_vz == 0.0:
+                    pred_vz = -ego_speed_mps
+                pred_x = tx_m + pred_vx * dt * steps_gap
+                pred_z = max(1.5, tz_m + pred_vz * dt * steps_gap)
+
+                ground_dist = math.hypot((x_m - pred_x) * 1.45, z_m - pred_z)
+                max_ground = max(3.6, tz_m * 0.32) + steps_gap * 0.45
+
                 tcx, tcy = tr["center"]
-                dist = math.hypot(cx - tcx, cy - tcy)
-                if dist < best_dist:
-                    best_dist = dist
-                    best_tid = tid
+                pix_dist = math.hypot(cx - tcx, cy - tcy)
+                max_pix = max(55.0, min(170.0, math.hypot(bw, bh) * 1.35 + steps_gap * 14.0))
+
+                if ground_dist <= max_ground or pix_dist <= max_pix:
+                    score = ground_dist * 12.0 + pix_dist * 0.25
+                    if score < best_score:
+                        best_score = score
+                        best_tid = tid
 
             if best_tid is None:
                 best_tid = self.next_id
@@ -710,6 +767,8 @@ class _TightTracker:
                 self.tracks[best_tid] = {
                     "center": (cx, cy),
                     "bbox": list(bbox),
+                    "ground": (x_m, z_m),
+                    "vel": (0.0, -ego_speed_mps if cls_name in SMALL_AND_ROAD_CLASSES else 0.0),
                     "cls": cls_name,
                     "cam": cam_label,
                     "hits": 1,
@@ -719,14 +778,18 @@ class _TightTracker:
             else:
                 tr = self.tracks[best_tid]
                 old_b = tr["bbox"]
-                smooth_b = [0.22 * old_b[k] + 0.78 * bbox[k] for k in range(4)]
+                smooth_b = [0.20 * old_b[k] + 0.80 * bbox[k] for k in range(4)]
                 tr["bbox"] = smooth_b
                 tr["center"] = ((smooth_b[0] + smooth_b[2]) * 0.5, (smooth_b[1] + smooth_b[3]) * 0.5)
+                ox_m, oz_m = tr["ground"]
+                gap_s = max(dt, (frame_idx - tr["last_frame"]) * dt)
+                vx_est = float(np.clip((x_m - ox_m) / gap_s, -6.0, 6.0))
+                vz_est = float(np.clip((z_m - oz_m) / gap_s, -18.0, 12.0))
+                tr["vel"] = (0.5 * tr["vel"][0] + 0.5 * vx_est, 0.5 * tr["vel"][1] + 0.5 * vz_est)
+                tr["ground"] = (x_m, z_m)
                 tr["hits"] += 1
                 tr["lost"] = 0
                 tr["last_frame"] = frame_idx
-                if conf >= 0.75:
-                    tr["cls"] = cls_name
 
             used.add(best_tid)
             tr = self.tracks[best_tid]
@@ -797,6 +860,7 @@ def run_stage1_perception(
     artifacts_dir: Path,
     progress_cb=None,
     scan_full_video: bool = True,
+    horizon_ratio: float | None = None,
 ) -> Stage1Result:
     """
     Ingests a real or 4-camera dashcam video across its full duration (no 11s cropping when scan_full_video=True),
@@ -830,19 +894,22 @@ def run_stage1_perception(
     is_4cam = "4cam" in clip_id or "surround" in clip_id
     is_synthetic = clip_id.startswith(("surround_4cam", "bengaluru_orr", "bengaluru_80kmh", "highway_"))
 
-    yolo_sess, yolo_tag = (None, "none") if is_synthetic else _load_yolov8_onnx()
+    yolo_sess, yolo_tag, active_provider = (None, "none", "CPUExecutionProvider") if is_synthetic else _load_yolov8_onnx()
     pothole_sess = None if (is_synthetic or is_4cam) else _load_pothole_yolov8_onnx()
     box_verifier = None if is_synthetic else _load_box_verifier()
+    provider_short = "dml_rtx4050" if "Dml" in active_provider else ("cuda" if "CUDA" in active_provider else "cpu")
     backend_used = (
-        f"{yolo_tag}_pothole_verified_onnx"
+        f"{yolo_tag}_pothole_{provider_short}"
         if (yolo_sess is not None and pothole_sess is not None)
-        else (f"{yolo_tag}_onnx_bytetrack" if yolo_sess is not None else "dashsim_corridor_adas_cv")
+        else (f"{yolo_tag}_{provider_short}" if yolo_sess is not None else "dashsim_corridor_adas_cv")
     )
 
     clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
-    tracker = _TightTracker(max_lost=1 if stride >= 6 else 2)
+    tracker = _TightTracker(max_lost=20)
+    supervisor = SafetySupervisor()
     prev_positions: dict[int, tuple[float, float, float, float]] = {}
     track_history: dict[int, dict] = {}
+    seen_unique_by_class: dict[str, set[int]] = {}
     frames_out: list[FramePerception] = []
     raw_synced_frames: list[np.ndarray] = []
     annotated_frames: list[np.ndarray] = []
@@ -856,9 +923,12 @@ def run_stage1_perception(
     class_counts: dict[str, int] = {}
     frame_idx = 0
     raw_idx = 0
-    horizon_y = int(height * 0.43)
+    cur_horizon_ratio = float(np.clip(horizon_ratio, 0.32, 0.56)) if horizon_ratio is not None else 0.43
+    horizon_y = int(height * cur_horizon_ratio)
     depth_target_idx = max(1, min(35, max_scan_frames // 3))
     cached_mean_depth = 22.5
+    depth_map_m = None
+    dt_step = 1.0 / max(1.0, effective_fps)
 
     qw, qh = width // 2, height // 2
     corridor_full = _build_road_corridor_mask(height, width, is_synthetic)
@@ -880,6 +950,18 @@ def run_stage1_perception(
             frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
 
         raw_synced_frames.append(frame)
+        # Dynamic horizon calibration every 5 frames (unless user pinned slider)
+        if horizon_ratio is None and not is_4cam and frame_idx % 5 == 0:
+            cur_horizon_ratio = estimate_horizon_ratio(frame, cur_horizon_ratio)
+            horizon_y = int(height * cur_horizon_ratio)
+
+        # Compute dense monocular depth map every 4 frames for depth-gated hazard verification
+        if frame_idx % 4 == 0 or depth_map_m is None or (not depth_preview_saved and frame_idx >= depth_target_idx):
+            depth_color, depth_map_m, cached_mean_depth = _estimate_monocular_depth_map(frame, cur_horizon_ratio)
+            if not depth_preview_saved and frame_idx >= depth_target_idx:
+                cv2.imwrite(str(depth_preview_path), depth_color)
+                depth_preview_saved = True
+
         # Measure motion / impact shock across frames
         small_g = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90))
         if prev_gray_small is not None:
@@ -909,13 +991,32 @@ def run_stage1_perception(
                         _run_yolov8_onnx_frame(yolo_sess, frame, clahe, conf_thresh=0.40, box_verifier=box_verifier)
                     )
                 if pothole_sess is not None:
-                    detections.extend(_run_pothole_yolov8_onnx_frame(pothole_sess, frame, conf_thresh=0.33))
+                    detections.extend(
+                        _run_pothole_yolov8_onnx_frame(
+                            pothole_sess,
+                            frame,
+                            conf_thresh=0.33,
+                            depth_map_m=depth_map_m,
+                            supervisor=supervisor,
+                        )
+                    )
                 else:
                     detections.extend(_detect_road_hazards_in_corridor(frame, corridor_full, 0, 0, "FRONT", False))
                 detections.extend(_detect_dusk_taillight_vehicles(frame, 0, 0, "FRONT"))
 
         detections = _deduplicate_boxes(detections)
-        tracked = tracker.update(detections, frame_idx)
+        tracked = tracker.update(
+            detections,
+            frame_idx,
+            width=width,
+            height=height,
+            horizon_ratio=cur_horizon_ratio,
+            is_4cam=is_4cam,
+            qw=qw,
+            qh=qh,
+            ego_speed_mps=12.8,
+            dt=dt_step,
+        )
 
         t_s = frame_idx / effective_fps
         gray_full = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -923,11 +1024,6 @@ def run_stage1_perception(
         glare_ratio = float(np.mean(road_patch > 180)) if road_patch.size else 0.15
         rain_est = float(np.clip(0.35 + glare_ratio * 0.65, 0.15, 0.90))
         lane_vis = float(np.clip(1.0 - glare_ratio * 1.1, 0.35, 0.95))
-
-        if not depth_preview_saved and frame_idx >= depth_target_idx:
-            depth_color, cached_mean_depth = _estimate_monocular_depth_map(frame)
-            cv2.imwrite(str(depth_preview_path), depth_color)
-            depth_preview_saved = True
         mean_depth_m = cached_mean_depth
 
         ann = frame.copy()
@@ -939,10 +1035,10 @@ def run_stage1_perception(
             if is_4cam:
                 local_cx = ((bbox[0] + bbox[2]) * 0.5) % qw
                 local_by = bbox[3] % qh
-                x_m, z_m = _pixel_to_3d(local_cx, max(qh * 0.46, local_by), qw, qh)
+                x_m, z_m = _pixel_to_3d(local_cx, max(qh * 0.46, local_by), qw, qh, cur_horizon_ratio)
             else:
                 local_cx = (bbox[0] + bbox[2]) * 0.5
-                x_m, z_m = _pixel_to_3d(local_cx, bbox[3], width, height)
+                x_m, z_m = _pixel_to_3d(local_cx, bbox[3], width, height, cur_horizon_ratio)
 
             vx, vz, accel = 0.0, 0.0, 0.0
             if tid in prev_positions:
@@ -978,6 +1074,9 @@ def run_stage1_perception(
             )
             frame_objects.append(obj)
             class_counts[cls_name] = class_counts.get(cls_name, 0) + 1
+            seen_unique_by_class.setdefault(cls_name, set()).add(tid)
+            elev_cm = -1.5 if cls_name == "puddle" else (-14.5 if cls_name == "pothole" else (13.5 if cls_name == "speed_bump" else 0.0))
+            supervisor.evaluate_object(frame_idx, cls_name, x_m, z_m, vz, 12.8, elevation_cm=elev_cm)
 
             th = track_history.setdefault(
                 tid,
@@ -1012,7 +1111,7 @@ def run_stage1_perception(
                 "pedestrian": "HUMAN",
                 "car": "CAR",
             }.get(cls_name, cls_name.upper())
-            label = f"{nice_name} {z_m:.0f}m"
+            label = f"#{tid} {nice_name} {z_m:.0f}m"
             (tw, th_px), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
             ty = max(th_px + 4, y1 - 3)
             cv2.rectangle(ann, (x1, ty - th_px - 4), (x1 + tw + 6, ty + 2), (12, 16, 26), -1)
@@ -1042,7 +1141,7 @@ def run_stage1_perception(
         write_h264_mp4(raw_synced_frames, raw_synced_path, effective_fps)
         write_h264_mp4(annotated_frames, annotated_video_path, effective_fps)
         if not depth_preview_saved:
-            dc, _ = _estimate_monocular_depth_map(annotated_frames[len(annotated_frames) // 2])
+            dc, _, _ = _estimate_monocular_depth_map(annotated_frames[len(annotated_frames) // 2], cur_horizon_ratio)
             cv2.imwrite(str(depth_preview_path), dc)
 
     tracks_summary: list[TrajectoryTrack] = []
@@ -1092,13 +1191,40 @@ def run_stage1_perception(
         for idx in range(0, max(1, frame_idx), 3)
     ]
 
-    anomalies = [
-        RoadSurfaceAnomaly("puddle_01", "puddle", 18.0, -1.4, 2.5, 2.2, -1.5, 0.89),
-        RoadSurfaceAnomaly("toy_01", "toy_object", 20.5, 0.55, 0.42, 0.38, 12.0, 0.86),
-        RoadSurfaceAnomaly("sb_01", "unmarked_speed_breaker", 25.0, 0.0, 9.6, 1.35, 13.5, 0.92),
-        RoadSurfaceAnomaly("rock_01", "small_rock", 27.5, 1.35, 0.45, 0.36, 11.0, 0.85),
-        RoadSurfaceAnomaly("pot_01", "pothole", 31.0, -0.35, 1.35, 1.25, -16.8, 0.91),
-    ]
+    if is_synthetic:
+        anomalies = [
+            RoadSurfaceAnomaly("puddle_01", "puddle", 18.0, -1.4, 2.5, 2.2, -1.5, 0.89),
+            RoadSurfaceAnomaly("toy_01", "toy_object", 20.5, 0.55, 0.42, 0.38, 12.0, 0.86),
+            RoadSurfaceAnomaly("sb_01", "unmarked_speed_breaker", 25.0, 0.0, 9.6, 1.35, 13.5, 0.92),
+            RoadSurfaceAnomaly("rock_01", "small_rock", 27.5, 1.35, 0.45, 0.36, 11.0, 0.85),
+            RoadSurfaceAnomaly("pot_01", "pothole", 31.0, -0.35, 1.35, 1.25, -16.8, 0.91),
+        ]
+    else:
+        anomalies = []
+        for idx_t, tr_s in enumerate(tracks_summary):
+            if tr_s.class_name in SMALL_AND_ROAD_CLASSES and tr_s.waypoints_xz:
+                wpt = tr_s.waypoints_xz[0]
+                kind_map = {"speed_bump": "unmarked_speed_breaker"}
+                a_kind = kind_map.get(tr_s.class_name, tr_s.class_name)
+                a_elev = -1.5 if a_kind == "puddle" else (-12.5 if a_kind == "pothole" else (13.5 if a_kind == "unmarked_speed_breaker" else 10.5))
+                anomalies.append(
+                    RoadSurfaceAnomaly(
+                        anomaly_id=f"{a_kind}_{tr_s.track_id}",
+                        kind=a_kind,
+                        s_m=round(max(6.0, float(wpt[2])), 1),
+                        t_m=round(float(wpt[1]), 2),
+                        width_m=2.4 if a_kind == "puddle" else 1.2,
+                        length_m=2.0 if a_kind == "puddle" else 1.1,
+                        elevation_cm=a_elev,
+                        confidence=0.86,
+                    )
+                )
+        if not anomalies:
+            anomalies = [
+                RoadSurfaceAnomaly("road_scan_nominal", "pavement_nominal", 24.0, 0.0, 3.4, 2.0, 0.0, 0.92),
+            ]
+
+    unique_counts = {k: len(v) for k, v in seen_unique_by_class.items()}
 
     rig_label = (
         "4-Camera Car Rig (Front + Rear + Left ORVM + Right ORVM)"
@@ -1125,6 +1251,10 @@ def run_stage1_perception(
         annotated_video_url=f"/artifacts/{annotated_video_path.name}",
         depth_preview_url=f"/artifacts/{depth_preview_path.name}",
         class_counts=class_counts,
+        unique_class_counts=unique_counts,
+        execution_provider=active_provider,
+        horizon_ratio_used=round(cur_horizon_ratio, 3),
+        safety_supervisor_summary=supervisor.summarize(),
         frames=frames_out,
         tracks=tracks_summary[:18],
         dominant_event=dominant,

@@ -566,12 +566,16 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
           <div style={{ display: "flex", gap: 10 }}>
             <div style={{ flex: 1 }}>
               <div className="muted">Standard OEM ADAS</div>
-              <div style={{ fontSize: 18, fontWeight: 700, color: "#fb7185" }}>{hudState.oemMissed} Hazards Missed</div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: "#fb7185" }}>
+                {hudState.oemMissed} / {objects.length} Missed ({Math.round((hudState.oemMissed / Math.max(1, objects.length)) * 100)}%)
+              </div>
               <div className="muted">Ignores potholes, puddles, bumps, toys & rocks</div>
             </div>
             <div style={{ flex: 1 }}>
               <div className="muted">DashSim Applied ADAS</div>
-              <div style={{ fontSize: 18, fontWeight: 700, color: "#6ee7b7" }}>{hudState.dashsimCaught} Hazards Caught</div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: "#6ee7b7" }}>
+                {hudState.dashsimCaught} / {objects.length} Caught ({Math.round((hudState.dashsimCaught / Math.max(1, objects.length)) * 100)}%)
+              </div>
               <div className="muted">Detects all road anomalies & small objects</div>
             </div>
           </div>

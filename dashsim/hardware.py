@@ -84,18 +84,34 @@ def probe_hardware_status(carla_host: str = "127.0.0.1", carla_port: int = 2000)
     packages = {
         "torch": importlib.util.find_spec("torch") is not None,
         "ultralytics": importlib.util.find_spec("ultralytics") is not None,
+        "onnxruntime_gpu": False,
         "transformers": importlib.util.find_spec("transformers") is not None,
         "stable_baselines3": importlib.util.find_spec("stable_baselines3") is not None,
         "ray": importlib.util.find_spec("ray") is not None,
         "cv2": importlib.util.find_spec("cv2") is not None,
         "pandas": importlib.util.find_spec("pandas") is not None,
     }
+    onnx_provider = "CPUExecutionProvider"
+    if importlib.util.find_spec("onnxruntime") is not None:
+        try:
+            import onnxruntime as ort
+
+            avail = ort.get_available_providers()
+            for p in ("CUDAExecutionProvider", "DmlExecutionProvider"):
+                if p in avail:
+                    packages["onnxruntime_gpu"] = True
+                    onnx_provider = p
+                    break
+        except Exception:
+            pass
     carla_pkg = importlib.util.find_spec("carla") is not None
     carla_reachable = _check_carla_socket(carla_host, carla_port)
     carla_paths = _find_carla_installs()
 
     if carla_pkg and carla_reachable:
-        recommended_mode = "CARLA 0.9.15 Live Co-Simulation (RTX 4050)"
+        recommended_mode = f"CARLA 0.9.15 Live Co-Simulation + {onnx_provider} (RTX 4050)"
+    elif packages["onnxruntime_gpu"]:
+        recommended_mode = f"RTX 4050 GPU Perception ({onnx_provider}) + Closed-Loop Sim (CARLA Standby)"
     elif packages["torch"] and packages["ultralytics"]:
         recommended_mode = "CUDA Perception + Closed-Loop Physics Sim (CARLA Standby)"
     else:

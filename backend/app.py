@@ -54,6 +54,8 @@ def _execute_pipeline_sync(job_id: str, params: dict[str, Any]) -> None:
         carla_host = str(params.get("carla_host", "127.0.0.1"))
         carla_port = int(params.get("carla_port", 2000))
         scan_full_video = bool(params.get("scan_full_video", True))
+        raw_horizon = params.get("horizon_ratio")
+        horizon_ratio = float(raw_horizon) if raw_horizon not in (None, "", "auto") else None
 
         # Prepare input clip
         job["status"] = "running"
@@ -85,6 +87,7 @@ def _execute_pipeline_sync(job_id: str, params: dict[str, Any]) -> None:
             ARTIFACTS_DIR,
             progress_cb=s1_cb,
             scan_full_video=scan_full_video,
+            horizon_ratio=horizon_ratio,
         )
         if s1_res.raw_video_url:
             job["raw_clip_url"] = s1_res.raw_video_url

@@ -121,6 +121,10 @@ class Stage1Result:
     camera_rig: str = "Front Dashcam (1080p)"
     incident_risk_label: str = "Normal Traffic Flow"
     incident_confidence: float = 0.0
+    unique_class_counts: dict[str, int] = field(default_factory=dict)
+    execution_provider: str = "CPUExecutionProvider"
+    horizon_ratio_used: float = 0.43
+    safety_supervisor_summary: dict[str, Any] = field(default_factory=dict)
     visual_odometry: list[VisualOdometryPose] = field(default_factory=list)
     surface_anomalies: list[RoadSurfaceAnomaly] = field(default_factory=list)
 
@@ -267,6 +271,8 @@ class Stage4Result:
     outcomes: list[VariationTestOutcome]
     adas_version_comparison: list[dict[str, Any]] = field(default_factory=list)
     max_suspension_compression_cm: float = 0.0
+    wet_glare_failures: int = 0
+    wet_glare_runs: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

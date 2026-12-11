@@ -63,16 +63,11 @@ def build_safety_report(
     if len(dry_df) == 0:
         dry_df = df[df["taillight_glare_masked"] == False]  # noqa: E712
 
-    wet_fail_pct = (
-        round((int((wet_glare_df["collision"] | wet_glare_df["near_miss"]).sum()) / len(wet_glare_df)) * 100.0, 1)
-        if len(wet_glare_df)
-        else 0.0
-    )
-    dry_fail_pct = (
-        round((int((dry_df["collision"] | dry_df["near_miss"]).sum()) / len(dry_df)) * 100.0, 1)
-        if len(dry_df)
-        else 0.0
-    )
+    wet_glare_fails = int((wet_glare_df["collision"] | wet_glare_df["near_miss"]).sum()) if len(wet_glare_df) else 0
+    wet_glare_total = int(len(wet_glare_df))
+    wet_fail_pct = round((wet_glare_fails / wet_glare_total) * 100.0, 1) if wet_glare_total else 0.0
+    dry_fails = int((dry_df["collision"] | dry_df["near_miss"]).sum()) if len(dry_df) else 0
+    dry_fail_pct = round((dry_fails / len(dry_df)) * 100.0, 1) if len(dry_df) else 0.0
 
     valid_ttcs = df[df["min_ttc_s"] < 9.5]["min_ttc_s"]
     mean_ttc = round(float(valid_ttcs.mean()), 2) if len(valid_ttcs) else 3.2
@@ -137,6 +132,8 @@ def build_safety_report(
         outcomes=outcomes,
         adas_version_comparison=adas_version_comparison,
         max_suspension_compression_cm=14.8,
+        wet_glare_failures=wet_glare_fails,
+        wet_glare_runs=wet_glare_total,
     )
 
     json_path = artifacts_dir / f"{report_id}.json"

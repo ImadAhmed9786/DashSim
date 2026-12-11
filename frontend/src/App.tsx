@@ -33,6 +33,9 @@ export function App() {
   });
   const [stitching, setStitching] = useState<boolean>(false);
   const [scanFullVideo, setScanFullVideo] = useState<boolean>(true);
+  const [horizonAuto, setHorizonAuto] = useState<boolean>(true);
+  const [horizonRatio, setHorizonRatio] = useState<number>(0.43);
+  const [camViewMode, setCamViewMode] = useState<"compare" | "quad" | "front" | "rear" | "left" | "right">("compare");
 
   const [numVariations, setNumVariations] = useState<number>(500);
   const [egoSpeedKmh, setEgoSpeedKmh] = useState<number>(48);
@@ -155,6 +158,7 @@ export function App() {
         carla_host: carlaHost,
         carla_port: carlaPort,
         scan_full_video: scanFullVideo,
+        horizon_ratio: horizonAuto ? "auto" : horizonRatio,
       }),
     });
     if (res.ok) {
@@ -418,6 +422,26 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
               />
             </div>
 
+            <div className="slider-row">
+              <div className="slider-head">
+                <span>Horizon Calibration ({horizonAuto ? "Auto VP" : `${Math.round(horizonRatio * 100)}%`})</span>
+                <label style={{ fontSize: 11, display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+                  <input type="checkbox" checked={horizonAuto} onChange={(e) => setHorizonAuto(e.target.checked)} />
+                  Auto
+                </label>
+              </div>
+              {!horizonAuto && (
+                <input
+                  type="range"
+                  min={0.32}
+                  max={0.56}
+                  step={0.01}
+                  value={horizonRatio}
+                  onChange={(e) => setHorizonRatio(Number(e.target.value))}
+                />
+              )}
+            </div>
+
             <div style={{ display: "grid", gridTemplateColumns: "1fr 90px", gap: 8, marginBottom: 12 }}>
               <input
                 value={carlaHost}
@@ -541,14 +565,20 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
               <div className="kpi-card">
                 <div className="muted">Wet-Glare Failure Rate</div>
                 <div className="kpi-val" style={{ color: "#fb7185" }}>{job.stage4.wet_glare_failure_rate_pct}%</div>
-                <div className="muted">vs {job.stage4.dry_failure_rate_pct}% clear/dry</div>
+                <div className="muted">
+                  {job.stage4.wet_glare_runs
+                    ? `${job.stage4.wet_glare_failures ?? 0} / ${job.stage4.wet_glare_runs} glare runs (vs ${job.stage4.dry_failure_rate_pct}% dry)`
+                    : `vs ${job.stage4.dry_failure_rate_pct}% clear/dry`}
+                </div>
               </div>
               <div className="kpi-card">
-                <div className="muted">Collisions / Near-Misses</div>
+                <div className="muted">Collisions / Total Runs</div>
                 <div className="kpi-val" style={{ color: "#fcd34d" }}>
-                  {job.stage4.collisions} / {job.stage4.near_misses}
+                  {job.stage4.collisions} / {job.stage4.total_runs}
                 </div>
-                <div className="muted">AEB Fail: {job.stage4.aeb_failure_rate_pct}%</div>
+                <div className="muted">
+                  AEB Fail: {job.stage4.aeb_failure_rate_pct}% | Near-Miss: {job.stage4.near_misses}
+                </div>
               </div>
               <div className="kpi-card">
                 <div className="muted">False-Positive AEB</div>
@@ -564,38 +594,130 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
           )}
 
           {/* STAGE 1 VIEW */}
-          {activeStage === 1 && job?.stage1 && (
+          {activeStage === 1 && job?.stage1 && (() => {
+            const uniqueTotal = Object.values(job.stage1.unique_class_counts || {}).reduce((a, b) => a + b, 0) || job.stage1.tracks.length;
+            const sup = job.stage1.safety_supervisor_summary;
+            const quadTransform: Record<string, string> = {
+              front: "translate(0%, 0%) scale(2)",
+              rear: "translate(-50%, 0%) scale(2)",
+              left: "translate(0%, -50%) scale(2)",
+              right: "translate(-50%, -50%) scale(2)",
+            };
+            return (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <div className="card" style={{ borderColor: "rgba(56, 189, 248, 0.35)", padding: "10px 14px", fontSize: 12.5 }}>
-                <strong style={{ color: "#38bdf8" }}>What Stage 1 is doing:</strong> Taking footage from your car's
-                cameras ({job.stage1.camera_rig}) and detecting <strong>potholes</strong>,{" "}
-                <strong>instant speed bumps</strong>, vehicles, scooters, pedestrians, and stray animals with 3D depth.
+              <div className="card" style={{ borderColor: "rgba(56, 189, 248, 0.35)", padding: "10px 14px", fontSize: 12.5, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+                <div>
+                  <strong style={{ color: "#38bdf8" }}>What Stage 1 is doing:</strong> Detecting <strong>potholes</strong>,{" "}
+                  <strong>puddles</strong>, <strong>speed bumps</strong>, vehicles, scooters &amp; pedestrians across{" "}
+                  <strong>{job.stage1.camera_rig}</strong> ({uniqueTotal} unique physical objects tracked).
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {([
+                    { id: "compare", label: "Raw vs Tracked" },
+                    { id: "quad", label: "2×2 Quad View" },
+                    { id: "front", label: "Front Cam" },
+                    { id: "rear", label: "Rear Cam" },
+                    { id: "left", label: "L-ORVM" },
+                    { id: "right", label: "R-ORVM" },
+                  ] as const).map((m) => (
+                    <button
+                      key={m.id}
+                      className={`pill ${camViewMode === m.id ? "ok" : ""}`}
+                      style={{ cursor: "pointer", fontSize: 11 }}
+                      onClick={() => setCamViewMode(m.id)}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="grid-2">
+
+              {camViewMode === "compare" && (
+                <div className="grid-2">
+                  <div className="card">
+                    <div className="card-title">
+                      <span>Raw Indian Dashcam Input</span>
+                      <span className="pill">{job.stage1.fps} FPS | {job.stage1.duration_s}s</span>
+                    </div>
+                    {job.raw_clip_url && (
+                      <video src={job.raw_clip_url} controls autoPlay loop muted style={{ width: "100%", borderRadius: 10 }} />
+                    )}
+                  </div>
+                  <div className="card">
+                    <div className="card-title">
+                      <span>Stage 1: Tracked Indian Objects ({job.stage1.backend_used})</span>
+                      <span className="pill ok">{uniqueTotal} Unique Objects ({job.stage1.tracks.length} Tracks)</span>
+                    </div>
+                    {job.stage1.annotated_video_url && (
+                      <video src={job.stage1.annotated_video_url} controls autoPlay loop muted style={{ width: "100%", borderRadius: 10 }} />
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {camViewMode === "quad" && job.stage1.annotated_video_url && (
+                <div className="grid-2">
+                  {[
+                    { key: "front", title: "FRONT CAM (Primary Lane & Hazards)" },
+                    { key: "rear", title: "REAR CAM (Tailgaters & Rear Road)" },
+                    { key: "left", title: "LEFT ORVM (Blind-Spot & Shoulder)" },
+                    { key: "right", title: "RIGHT ORVM (Curb & Cut-In Guard)" },
+                  ].map((q) => (
+                    <div key={q.key} className="card" style={{ padding: 10 }}>
+                      <div className="card-title" style={{ marginBottom: 6 }}>
+                        <span>{q.title}</span>
+                        <span className="pill ok">LIVE 4-CAM</span>
+                      </div>
+                      <div style={{ width: "100%", aspectRatio: "16/9", overflow: "hidden", borderRadius: 8, position: "relative" }}>
+                        <video
+                          src={job.stage1!.annotated_video_url!}
+                          autoPlay
+                          loop
+                          muted
+                          style={{
+                            width: "100%",
+                            height: "100%",
+                            objectFit: "cover",
+                            transformOrigin: "0 0",
+                            transform: quadTransform[q.key],
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {camViewMode !== "compare" && camViewMode !== "quad" && job.stage1.annotated_video_url && (
                 <div className="card">
                   <div className="card-title">
-                    <span>Raw Indian Dashcam Input</span>
-                    <span className="pill">{job.stage1.fps} FPS | {job.stage1.duration_s}s</span>
+                    <span>Focused Camera Feed: {camViewMode.toUpperCase()}</span>
+                    <span className="pill ok">{uniqueTotal} Unique Objects</span>
                   </div>
-                  {job.raw_clip_url && (
-                    <video src={job.raw_clip_url} controls autoPlay loop muted style={{ width: "100%", borderRadius: 10 }} />
-                  )}
-                </div>
-                <div className="card">
-                  <div className="card-title">
-                    <span>Stage 1: Tracked Indian Objects ({job.stage1.backend_used})</span>
-                    <span className="pill ok">{job.stage1.tracks.length} 3D Tracks</span>
+                  <div style={{ width: "100%", maxWidth: 820, aspectRatio: "16/9", overflow: "hidden", borderRadius: 10, margin: "0 auto" }}>
+                    <video
+                      src={job.stage1.annotated_video_url}
+                      controls
+                      autoPlay
+                      loop
+                      muted
+                      style={{
+                        width: "100%",
+                        height: "100%",
+                        objectFit: "cover",
+                        transformOrigin: "0 0",
+                        transform: quadTransform[camViewMode],
+                      }}
+                    />
                   </div>
-                  {job.stage1.annotated_video_url && (
-                    <video src={job.stage1.annotated_video_url} controls autoPlay loop muted style={{ width: "100%", borderRadius: 10 }} />
-                  )}
                 </div>
-              </div>
+              )}
 
               <div className="grid-2">
                 <div className="card">
                   <div className="card-title">
-                    <span>Monocular Depth Estimation (Road & Pothole Geometry)</span>
+                    <span>Monocular Depth Estimation & Safety Supervisor</span>
+                    <span className="pill ok">{job.stage1.execution_provider || "ONNX"} | Horizon {Math.round((job.stage1.horizon_ratio_used || 0.43) * 100)}%</span>
                   </div>
                   {job.stage1.depth_preview_url && (
                     <img
@@ -608,6 +730,14 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
                     Camera Rig: <strong style={{ color: "#38bdf8" }}>{job.stage1.camera_rig || "Front Dashcam"}</strong> |
                     Dominant Event: <strong style={{ color: "#fcd34d" }}>{job.stage1.dominant_event}</strong>
                   </div>
+                  {sup && (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                      <span className="pill ok">Shadow/Tar Rejected: {sup.rejected_flat_shadows}</span>
+                      <span className="pill warn">Puddle Speed Caps: {sup.puddle_speed_caps}</span>
+                      <span className="pill danger">Pothole Brake Guards: {sup.pothole_brake_guards}</span>
+                      <span className="pill">Min TTC: {sup.min_ttc_s}s</span>
+                    </div>
+                  )}
                   {job.stage1.incident_risk_label && (
                     <div style={{ marginTop: 8 }}>
                       <span className={`pill ${job.stage1.incident_risk_label.includes("Normal") ? "ok" : "danger"}`}>
@@ -619,8 +749,7 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
                   {job.stage1.surface_anomalies && job.stage1.surface_anomalies.length > 0 && (
                     <div style={{ marginTop: 10 }}>
                       <div className="muted" style={{ marginBottom: 6, fontWeight: 600 }}>
-                        Depth Anything V2 Road-Surface Anomalies & ORB-SLAM3 Ego Odometry (
-                        {job.stage1.visual_odometry?.length || 0} poses)
+                        Depth-Verified Road Anomalies & Visual Odometry ({job.stage1.visual_odometry?.length || 0} poses)
                       </div>
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                         {job.stage1.surface_anomalies.map((a) => (
@@ -669,7 +798,8 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
                 </div>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* STAGE 2 VIEW: Interactive 3D Simulator + Apply ADAS + Engineering Exports */}
           {activeStage === 2 && job?.stage2 && (

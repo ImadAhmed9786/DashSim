@@ -10,6 +10,9 @@ python-multipart>=0.0.9
 websockets>=13.0
 imageio-ffmpeg>=0.5.0
 onnxruntime>=1.19.0
+scikit-learn>=1.5.0
+joblib>=1.4.0
+pillow>=10.0.0
 
 # Optional / RTX 4050 GPU + CARLA 0.9.15 Environment (Python 3.8 - 3.10 recommended for CARLA 0.9.15 wheel)
 # torch>=2.3.0+cu121

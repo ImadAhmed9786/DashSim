@@ -68,6 +68,19 @@ export interface Stage1Result {
   annotated_video_url: string | null;
   depth_preview_url: string | null;
   class_counts: Record<string, number>;
+  unique_class_counts?: Record<string, number>;
+  execution_provider?: string;
+  horizon_ratio_used?: number;
+  safety_supervisor_summary?: {
+    rejected_flat_shadows: number;
+    puddle_speed_caps: number;
+    pothole_brake_guards: number;
+    bump_pre_decels: number;
+    small_object_avoids: number;
+    aeb_emergencies: number;
+    min_ttc_s: number;
+    recommended_max_speed_kmh: number;
+  };
   tracks: TrajectoryTrack[];
   dominant_event: string;
   camera_rig?: string;
@@ -229,6 +242,8 @@ export interface Stage4Result {
     mean_latency_ms: number;
   }>;
   max_suspension_compression_cm?: number;
+  wet_glare_failures?: number;
+  wet_glare_runs?: number;
 }
 
 export interface PipelineJob {
