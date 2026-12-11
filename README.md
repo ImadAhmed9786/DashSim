@@ -23,7 +23,11 @@ DashSim takes raw footage from the **4 cameras mounted on a car (Front, Rear, Le
 
 ## Quick Start
 
-### 1. Start the Backend + Built Dashboard (`http://127.0.0.1:8000`)
+### Option A: One-Click Local Desktop App (No Terminal Needed)
+1. Double-click **`DashSim.lnk`** (or **`DashSim.vbs`**) in `d:\Models\DashSim` — it starts the local server silently (`pythonw.exe`) and opens DashSim in a dedicated desktop app window.
+2. To add a shortcut directly to your **Windows Desktop & Start Menu**, double-click **`Install_Desktop_Shortcut.bat`** once.
+
+### Option B: Start Manually from Terminal (`http://127.0.0.1:8000`)
 ```powershell
 & "C:\Users\Imad Ahmed\AppData\Local\Python\bin\python3.exe" -m uvicorn backend.app:app --host 127.0.0.1 --port 8000
 ```

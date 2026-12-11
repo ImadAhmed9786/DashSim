@@ -100,7 +100,13 @@ def write_h264_mp4(frames_bgr: list[np.ndarray], out_path: Path, fps: float) -> 
             "+faststart",
             str(out_path),
         ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         assert proc.stdin is not None
         for frame in frames_bgr:
             proc.stdin.write(frame.tobytes())

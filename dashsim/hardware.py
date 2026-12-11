@@ -44,6 +44,7 @@ def _query_nvidia_smi() -> tuple[str, int, int, int, str]:
             text=True,
             timeout=3,
             check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         line = proc.stdout.strip().splitlines()[0]
         parts = [p.strip() for p in line.split(",")]
