@@ -8,6 +8,7 @@ __pycache__/
 
 # Runtime generated videos, artifacts & uploads
 runtime/
+videofortraining/
 
 # Node / Frontend
 frontend/node_modules/
@@ -19,3 +20,4 @@ Thumbs.db
 .vscode/
 .idea/
 *.lnk
+*.exe

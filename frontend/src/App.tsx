@@ -32,6 +32,7 @@ export function App() {
     right_orvm: null,
   });
   const [stitching, setStitching] = useState<boolean>(false);
+  const [scanFullVideo, setScanFullVideo] = useState<boolean>(true);
 
   const [numVariations, setNumVariations] = useState<number>(500);
   const [egoSpeedKmh, setEgoSpeedKmh] = useState<number>(48);
@@ -153,6 +154,7 @@ export function App() {
         glare_bias: glareBias,
         carla_host: carlaHost,
         carla_port: carlaPort,
+        scan_full_video: scanFullVideo,
       }),
     });
     if (res.ok) {
@@ -324,6 +326,14 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
                   {stitching ? "Stitching 4 Cameras..." : "Stitch 4 Cameras & Load"}
                 </button>
               )}
+              <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, fontSize: 12, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={scanFullVideo}
+                  onChange={(e) => setScanFullVideo(e.target.checked)}
+                />
+                <span>Scan Full Video (No 11s Crop)</span>
+              </label>
             </div>
           </div>
 
@@ -598,6 +608,14 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
                     Camera Rig: <strong style={{ color: "#38bdf8" }}>{job.stage1.camera_rig || "Front Dashcam"}</strong> |
                     Dominant Event: <strong style={{ color: "#fcd34d" }}>{job.stage1.dominant_event}</strong>
                   </div>
+                  {job.stage1.incident_risk_label && (
+                    <div style={{ marginTop: 8 }}>
+                      <span className={`pill ${job.stage1.incident_risk_label.includes("Normal") ? "ok" : "danger"}`}>
+                        AI Scene Classification: {job.stage1.incident_risk_label} (
+                        {Math.round((job.stage1.incident_confidence || 0) * 100)}%)
+                      </span>
+                    </div>
+                  )}
                   {job.stage1.surface_anomalies && job.stage1.surface_anomalies.length > 0 && (
                     <div style={{ marginTop: 10 }}>
                       <div className="muted" style={{ marginBottom: 6, fontWeight: 600 }}>

@@ -53,6 +53,7 @@ def _execute_pipeline_sync(job_id: str, params: dict[str, Any]) -> None:
         glare_bias = params.get("glare_bias")
         carla_host = str(params.get("carla_host", "127.0.0.1"))
         carla_port = int(params.get("carla_port", 2000))
+        scan_full_video = bool(params.get("scan_full_video", True))
 
         # Prepare input clip
         job["status"] = "running"
@@ -78,7 +79,13 @@ def _execute_pipeline_sync(job_id: str, params: dict[str, Any]) -> None:
         def s1_cb(p: float) -> None:
             job["stage_progress"] = round(p, 2)
 
-        s1_res = run_stage1_perception(clip_path, clip_id, ARTIFACTS_DIR, progress_cb=s1_cb)
+        s1_res = run_stage1_perception(
+            clip_path,
+            clip_id,
+            ARTIFACTS_DIR,
+            progress_cb=s1_cb,
+            scan_full_video=scan_full_video,
+        )
         if s1_res.raw_video_url:
             job["raw_clip_url"] = s1_res.raw_video_url
         job["stage1"] = s1_res.to_dict()

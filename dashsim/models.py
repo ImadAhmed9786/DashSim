@@ -119,6 +119,8 @@ class Stage1Result:
     dominant_event: str
     raw_video_url: str | None = None
     camera_rig: str = "Front Dashcam (1080p)"
+    incident_risk_label: str = "Normal Traffic Flow"
+    incident_confidence: float = 0.0
     visual_odometry: list[VisualOdometryPose] = field(default_factory=list)
     surface_anomalies: list[RoadSurfaceAnomaly] = field(default_factory=list)
 

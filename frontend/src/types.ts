@@ -71,6 +71,8 @@ export interface Stage1Result {
   tracks: TrajectoryTrack[];
   dominant_event: string;
   camera_rig?: string;
+  incident_risk_label?: string;
+  incident_confidence?: number;
   visual_odometry?: VisualOdometryPose[];
   surface_anomalies?: RoadSurfaceAnomaly[];
 }
