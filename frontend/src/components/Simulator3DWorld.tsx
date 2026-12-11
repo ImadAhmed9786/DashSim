@@ -93,22 +93,32 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
   const lastMouse = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
 
   // Live simulation state
-  const simRef = useRef<{ egoZ: number; egoX: number; speedKmh: number; logs: string[] }>({
+  const simRef = useRef<{ egoZ: number; egoX: number; speedKmh: number; targetSpeedKmh: number; hudBanner: string; logs: string[] }>({
     egoZ: 2.0,
     egoX: 0.0,
     speedKmh: baseSpeedKmh,
+    targetSpeedKmh: baseSpeedKmh,
+    hudBanner: "SPEED SAFE — NO BRAKING NEEDED",
     logs: [],
   });
   const [hudState, setHudState] = useState<{
     egoZ: number;
     speedKmh: number;
-    activeAlerts: Array<{ label: string; action: string; dist: number; kind: string }>;
+    zMaxM: number;
+    activeAlerts: Array<{ label: string; action: string; dist: number; kind: string; vSafe: number | null; decel: number }>;
+    staticSideCount: number;
+    requiredDecelMps2: number;
+    hudStatus: string;
     oemMissed: number;
     dashsimCaught: number;
   }>({
     egoZ: 2.0,
     speedKmh: baseSpeedKmh,
+    zMaxM: Math.max(15.0, (baseSpeedKmh * baseSpeedKmh) / 140.0 + 12.0),
     activeAlerts: [],
+    staticSideCount: 0,
+    requiredDecelMps2: 0,
+    hudStatus: "SPEED SAFE — NO BRAKING NEEDED",
     oemMissed: 0,
     dashsimCaught: 0,
   });
@@ -127,7 +137,7 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
   }, [camPreset]);
 
   const resetSim = () => {
-    simRef.current = { egoZ: 2.0, egoX: 0.0, speedKmh: baseSpeedKmh, logs: [] };
+    simRef.current = { egoZ: 2.0, egoX: 0.0, speedKmh: baseSpeedKmh, targetSpeedKmh: baseSpeedKmh, hudBanner: "SPEED SAFE — NO BRAKING NEEDED", logs: [] };
     setPlaying(true);
   };
 
@@ -135,38 +145,83 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
     const timer = window.setInterval(() => {
       const s = simRef.current;
       if (playing) {
-        // Compute ADAS reactions inside the 3D world
+        // Compute Ego-Corridor Path Gating & Severity-Based Safe Speed Limits inside the 3D world
+        const zMaxM = Math.max(15.0, (s.speedKmh * s.speedKmh) / 140.0 + 12.0);
         let targetSpeed = baseSpeedKmh;
         let targetX = 0.0;
-        const alerts: Array<{ label: string; action: string; dist: number; kind: string }> = [];
+        let maxReqDecel = 0.0;
+        let minVSafeActive: number | null = null;
+        let staticSideCount = 0;
+        const alerts: Array<{ label: string; action: string; dist: number; kind: string; vSafe: number | null; decel: number }> = [];
 
         for (const obj of objects) {
           const dist = obj.z_m - s.egoZ;
-          if (dist > -1.0 && dist < 24.0) {
-            const detected = adasMode === "dashsim" ? obj.dashsim_detected : obj.oem_detected;
-            if (detected) {
-              alerts.push({ label: obj.label, action: obj.adas_action, dist, kind: obj.kind });
-              if (adasMode === "dashsim") {
-                if (obj.kind === "speed_bump" || obj.kind === "pothole") {
-                  targetSpeed = Math.min(targetSpeed, 20.0);
-                } else if (obj.kind === "puddle") {
-                  targetSpeed = Math.min(targetSpeed, 28.0);
-                } else if (obj.kind === "toy_object" || obj.kind === "small_rock") {
-                  targetSpeed = Math.min(targetSpeed, 24.0);
-                  // Micro-steer around small rock/toy
-                  if (Math.abs(obj.x_m - s.egoX) < 0.9) {
-                    targetX = obj.x_m >= 0 ? -0.65 : 0.65;
-                  }
-                } else if (obj.kind === "auto_rickshaw" || obj.kind === "cow_stray" || obj.kind === "pedestrian") {
-                  if (dist < 14.0 && Math.abs(obj.x_m - s.egoX) < 1.5) {
-                    targetSpeed = Math.min(targetSpeed, 12.0);
-                  }
-                }
+          if (dist < -0.5 || dist > zMaxM) continue;
+
+          // Ego-Corridor lateral check (±1.25 m); ignore stationary side objects on shoulder
+          const relX = Math.abs(obj.x_m - s.egoX);
+          const lateralVx = obj.speed_mps > 0.5 && relX > 1.25 ? -Math.sign(obj.x_m - s.egoX) * 0.6 : 0.0;
+          const predictedIn25s = Math.abs(obj.x_m + lateralVx * 2.5 - s.egoX) <= 1.25;
+          const inCorridor = relX <= 1.25 || (Math.abs(lateralVx) >= 0.2 && predictedIn25s);
+          if (!inCorridor) {
+            staticSideCount += 1;
+            continue;
+          }
+
+          const detected = adasMode === "dashsim" ? obj.dashsim_detected : obj.oem_detected;
+          if (!detected) continue;
+
+          // Severity-based Safe Traversal Speed Limit (V_safe)
+          let vSafe: number | null = null;
+          if (obj.kind === "pothole") {
+            vSafe = Math.abs(obj.elevation_cm) >= 15.0 ? 12.0 : 25.0;
+          } else if (obj.kind === "speed_bump") {
+            vSafe = 18.0;
+          } else if (obj.kind === "puddle") {
+            vSafe = 30.0;
+          } else if (obj.kind === "toy_object" || obj.kind === "small_rock") {
+            vSafe = 0.0;
+          } else if (dist < 16.0) {
+            vSafe = 12.0;
+          }
+
+          let reqDecel = 0.0;
+          let actionText = obj.adas_action;
+          if (adasMode === "dashsim" && vSafe !== null) {
+            if (obj.kind === "toy_object" || obj.kind === "small_rock") {
+              if (relX < 0.95) {
+                targetX = obj.x_m >= s.egoX ? -0.68 : 0.68;
               }
+              if (s.speedKmh > vSafe) {
+                reqDecel = ((s.speedKmh / 3.6) ** 2 - (vSafe / 3.6) ** 2) / (2.0 * Math.max(dist - 1.5, 0.5));
+                targetSpeed = Math.min(targetSpeed, 22.0); // Micro-steer + slow safely
+                actionText = `MICRO-STEER / DECEL (${reqDecel.toFixed(1)} m/s²)`;
+              } else {
+                actionText = "NO_ACTION_SPEED_SAFE";
+              }
+            } else if (s.speedKmh > vSafe) {
+              reqDecel = ((s.speedKmh / 3.6) ** 2 - (vSafe / 3.6) ** 2) / (2.0 * Math.max(dist - 1.5, 0.5));
+              targetSpeed = Math.min(targetSpeed, vSafe);
+              actionText = `DECELERATE_TO_${vSafe}_KMH (-${reqDecel.toFixed(1)} m/s²)`;
+              maxReqDecel = Math.max(maxReqDecel, reqDecel);
+              minVSafeActive = minVSafeActive === null ? vSafe : Math.min(minVSafeActive, vSafe);
+            } else {
+              actionText = `SPEED SAFE (<= ${vSafe} km/h)`;
             }
           }
+
+          alerts.push({ label: obj.label, action: actionText, dist, kind: obj.kind, vSafe, decel: reqDecel });
         }
 
+        const hudStatus =
+          adasMode === "oem"
+            ? "STANDARD OEM — ROAD HAZARDS UNPROTECTED"
+            : maxReqDecel > 0.05 && minVSafeActive !== null
+              ? `DECELERATING TO ${minVSafeActive} KM/H (-${maxReqDecel.toFixed(2)} m/s²)`
+              : "SPEED SAFE — NO BRAKING NEEDED";
+
+        s.targetSpeedKmh = targetSpeed;
+        s.hudBanner = hudStatus;
         s.speedKmh += (targetSpeed - s.speedKmh) * 0.14;
         s.egoX += (targetX - s.egoX) * 0.12;
         s.egoZ += (s.speedKmh / 3.6) * 0.05;
@@ -181,7 +236,11 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
         setHudState({
           egoZ: s.egoZ,
           speedKmh: s.speedKmh,
+          zMaxM,
           activeAlerts: alerts,
+          staticSideCount,
+          requiredDecelMps2: maxReqDecel,
+          hudStatus,
           oemMissed,
           dashsimCaught,
         });
@@ -278,9 +337,20 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
         }
       }
 
-      // Draw 4-Camera FOV Cones around Ego Car (Front, Rear, L-ORVM, R-ORVM)
+      // Draw 4-Camera FOV Cones & Dynamic Ego-Path Corridor (±1.25m × Z_max)
       const ez = s.egoZ;
       const ex = s.egoX;
+      const dynZMax = Math.max(15.0, (s.speedKmh * s.speedKmh) / 140.0 + 12.0);
+      drawQuad(
+        [
+          [ex - 1.25, 0.04, ez + 1.0],
+          [ex + 1.25, 0.04, ez + 1.0],
+          [ex + 1.25, 0.04, ez + Math.min(48.0, dynZMax)],
+          [ex - 1.25, 0.04, ez + Math.min(48.0, dynZMax)],
+        ],
+        "rgba(52, 211, 153, 0.09)",
+        "rgba(52, 211, 153, 0.55)"
+      );
       drawQuad(
         [
           [ex, 0.1, ez + 2.0],
@@ -450,20 +520,27 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
       }
 
       // Top-left 3D Sim Status Overlay
-      ctx.fillStyle = "rgba(7, 11, 20, 0.8)";
-      ctx.fillRect(10, 10, 355, 44);
+      ctx.fillStyle = "rgba(7, 11, 20, 0.85)";
+      ctx.fillRect(10, 10, 445, 58);
       ctx.fillStyle = adasMode === "dashsim" ? "#6ee7b7" : "#fda4af";
       ctx.font = "bold 12px monospace";
       ctx.fillText(
         adasMode === "dashsim"
-          ? `DASHSIM ADAS ACTIVE | ${s.speedKmh.toFixed(0)} km/h | 4-CAM FUSION`
+          ? `DASHSIM CORRIDOR (±1.25m × ${Math.max(15, (s.speedKmh * s.speedKmh) / 140 + 12).toFixed(0)}m) | ${s.speedKmh.toFixed(0)} km/h`
           : `STANDARD OEM ADAS | ${s.speedKmh.toFixed(0)} km/h | CARS/HUMANS ONLY`,
         18,
-        28
+        27
       );
+      ctx.fillStyle = adasMode === "dashsim" ? "#38bdf8" : "#fda4af";
+      ctx.font = "bold 11px monospace";
+      const liveBanner =
+        adasMode === "oem"
+          ? "ROAD HAZARDS UNPROTECTED"
+          : s.hudBanner || "SPEED SAFE — NO BRAKING NEEDED";
+      ctx.fillText(liveBanner, 18, 44);
       ctx.fillStyle = "#94a3b8";
-      ctx.font = "11px monospace";
-      ctx.fillText(`Ego Position: ${s.egoZ.toFixed(1)}m | Drag to Orbit 3D World`, 18, 46);
+      ctx.font = "10.5px monospace";
+      ctx.fillText(`Ego: ${s.egoZ.toFixed(1)}m | Drag to Orbit 3D World`, 18, 60);
     }, 50);
 
     return () => window.clearInterval(timer);
@@ -536,14 +613,19 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
       {/* Live ADAS Detections & Comparison */}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginTop: 12 }}>
         <div style={{ background: "rgba(18, 27, 47, 0.75)", padding: 12, borderRadius: 10, border: "1px solid var(--border)" }}>
-          <div style={{ fontWeight: 700, fontSize: 12.5, marginBottom: 6 }}>
-            Live ADAS Actions Ahead ({hudState.activeAlerts.length})
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, gap: 6, flexWrap: "wrap" }}>
+            <span style={{ fontWeight: 700, fontSize: 12.5 }}>
+              Ego Corridor Threats (±1.25m × {hudState.zMaxM.toFixed(0)}m): {hudState.activeAlerts.length}
+            </span>
+            <span className={`pill ${hudState.requiredDecelMps2 > 0 ? "warn" : "ok"}`} style={{ fontSize: 10.5 }}>
+              {hudState.hudStatus}
+            </span>
           </div>
           {hudState.activeAlerts.length === 0 ? (
             <div className="muted">
               {adasMode === "oem"
                 ? "Standard OEM ADAS sees no cars/humans — driving blindly over potholes, bumps, toys & rocks!"
-                : "Scanning 4 cameras (Front, Rear, Left/Right ORVMs)..."}
+                : `SPEED SAFE — NO BRAKING NEEDED (Corridor ±1.25m × ${hudState.zMaxM.toFixed(0)}m clear | ${hudState.staticSideCount} shoulder objects dimmed)`}
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
@@ -552,7 +634,7 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
                   <span>
                     <strong style={{ color: "#38bdf8" }}>{a.label}</strong> ({a.dist.toFixed(1)}m)
                   </span>
-                  <span className="pill ok" style={{ fontSize: 10.5 }}>{a.action}</span>
+                  <span className={`pill ${a.decel > 0 ? "warn" : "ok"}`} style={{ fontSize: 10.5 }}>{a.action}</span>
                 </div>
               ))}
             </div>

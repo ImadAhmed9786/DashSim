@@ -88,6 +88,8 @@ def _execute_pipeline_sync(job_id: str, params: dict[str, Any]) -> None:
             progress_cb=s1_cb,
             scan_full_video=scan_full_video,
             horizon_ratio=horizon_ratio,
+            ego_speed_kmh=ego_speed_kmh,
+            ttc_trigger_s=ttc_trigger_s,
         )
         if s1_res.raw_video_url:
             job["raw_clip_url"] = s1_res.raw_video_url

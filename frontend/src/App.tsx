@@ -369,8 +369,8 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
               </div>
               <input
                 type="range"
-                min={30}
-                max={75}
+                min={10}
+                max={80}
                 step={2}
                 value={egoSpeedKmh}
                 onChange={(e) => setEgoSpeedKmh(Number(e.target.value))}
@@ -732,10 +732,17 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
                   </div>
                   {sup && (
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                      <span className={`pill ${(sup.active_decel_events || 0) > 0 ? "warn" : "ok"}`}>
+                        {sup.hud_status || "SPEED SAFE — NO BRAKING NEEDED"}
+                      </span>
+                      <span className="pill">
+                        Corridor: ±{sup.corridor_half_width_m ?? 1.25}m × {sup.dynamic_z_max_m ?? 28.5}m
+                      </span>
+                      <span className="pill ok">Static Side Ignored: {sup.ignored_static_side ?? 0}</span>
                       <span className="pill ok">Shadow/Tar Rejected: {sup.rejected_flat_shadows}</span>
                       <span className="pill warn">Puddle Speed Caps: {sup.puddle_speed_caps}</span>
                       <span className="pill danger">Pothole Brake Guards: {sup.pothole_brake_guards}</span>
-                      <span className="pill">Min TTC: {sup.min_ttc_s}s</span>
+                      <span className="pill">Cut-Ins: {sup.cut_in_alerts ?? 0} | Min TTC: {sup.min_ttc_s}s</span>
                     </div>
                   )}
                   {job.stage1.incident_risk_label && (

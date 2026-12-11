@@ -861,6 +861,8 @@ def run_stage1_perception(
     progress_cb=None,
     scan_full_video: bool = True,
     horizon_ratio: float | None = None,
+    ego_speed_kmh: float = 48.0,
+    ttc_trigger_s: float = 1.35,
 ) -> Stage1Result:
     """
     Ingests a real or 4-camera dashcam video across its full duration (no 11s cropping when scan_full_video=True),
@@ -905,8 +907,9 @@ def run_stage1_perception(
     )
 
     clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+    ego_speed_mps = max(1.0, float(ego_speed_kmh) / 3.6)
     tracker = _TightTracker(max_lost=20)
-    supervisor = SafetySupervisor()
+    supervisor = SafetySupervisor(ego_speed_kmh=float(ego_speed_kmh))
     prev_positions: dict[int, tuple[float, float, float, float]] = {}
     track_history: dict[int, dict] = {}
     seen_unique_by_class: dict[str, set[int]] = {}
@@ -1014,7 +1017,7 @@ def run_stage1_perception(
             is_4cam=is_4cam,
             qw=qw,
             qh=qh,
-            ego_speed_mps=12.8,
+            ego_speed_mps=ego_speed_mps,
             dt=dt_step,
         )
 
@@ -1057,6 +1060,26 @@ def run_stage1_perception(
             elif cls_name == "speed_bump":
                 bumps_here += 1
 
+            if cls_name in SMALL_AND_ROAD_CLASSES:
+                h_met = compute_hazard_depth_metrics(frame, depth_map_m, bbox, cls_name, is_synthetic=is_synthetic)
+                elev_cm = h_met.elevation_cm
+            else:
+                elev_cm = 0.0
+
+            action_code, gate_status, is_active_threat, v_safe_kmh, req_decel = supervisor.evaluate_object(
+                frame_idx,
+                cls_name,
+                x_m,
+                z_m,
+                vx,
+                vz,
+                ego_speed_mps,
+                elevation_cm=elev_cm,
+                ttc_trigger_s=ttc_trigger_s,
+            )
+            if gate_status == "CUT_IN_PREDICTED":
+                lane_cut_risk = max(lane_cut_risk, 0.88)
+
             obj = DetectedObject3D(
                 track_id=tid,
                 class_name=cls_name,
@@ -1075,8 +1098,6 @@ def run_stage1_perception(
             frame_objects.append(obj)
             class_counts[cls_name] = class_counts.get(cls_name, 0) + 1
             seen_unique_by_class.setdefault(cls_name, set()).add(tid)
-            elev_cm = -1.5 if cls_name == "puddle" else (-14.5 if cls_name == "pothole" else (13.5 if cls_name == "speed_bump" else 0.0))
-            supervisor.evaluate_object(frame_idx, cls_name, x_m, z_m, vz, 12.8, elevation_cm=elev_cm)
 
             th = track_history.setdefault(
                 tid,
@@ -1087,17 +1108,14 @@ def run_stage1_perception(
                     "waypoints": [],
                     "max_lat": 0.0,
                     "peak_speed": 0.0,
+                    "elevation_cm": elev_cm,
                 },
             )
             th["last_frame"] = frame_idx
-            speed_kmh = 0.0 if cls_name in SMALL_AND_ROAD_CLASSES else math.hypot(vx, vz + 12.0) * 3.6
+            speed_kmh = 0.0 if cls_name in SMALL_AND_ROAD_CLASSES else math.hypot(vx, vz + ego_speed_mps) * 3.6
             th["peak_speed"] = max(th["peak_speed"], speed_kmh)
             th["max_lat"] = max(th["max_lat"], abs(vx))
             th["waypoints"].append([round(t_s, 2), round(x_m, 2), round(z_m, 2), round(speed_kmh / 3.6, 2)])
-
-            color = CLASS_COLORS.get(cls_name, (200, 220, 255))
-            x1, y1, x2, y2 = [int(v) for v in bbox]
-            cv2.rectangle(ann, (x1, y1), (x2, y2), color, 2)
 
             nice_name = {
                 "pothole": "POTHOLE",
@@ -1111,18 +1129,33 @@ def run_stage1_perception(
                 "pedestrian": "HUMAN",
                 "car": "CAR",
             }.get(cls_name, cls_name.upper())
-            label = f"#{tid} {nice_name} {z_m:.0f}m"
-            (tw, th_px), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
-            ty = max(th_px + 4, y1 - 3)
-            cv2.rectangle(ann, (x1, ty - th_px - 4), (x1 + tw + 6, ty + 2), (12, 16, 26), -1)
-            cv2.putText(ann, label, (x1 + 3, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.36, color, 1, cv2.LINE_AA)
+
+            x1, y1, x2, y2 = [int(v) for v in bbox]
+            if not is_active_threat:
+                # Dimmed static shoulder / out-of-range annotation with zero alert clutter
+                dim_col = (105, 115, 130)
+                cv2.rectangle(ann, (x1, y1), (x2, y2), dim_col, 1)
+                tag_suffix = "STATIC SIDE" if gate_status == "STATIC_SIDE" else f"{z_m:.0f}m"
+                label = f"#{tid} {nice_name} ({tag_suffix})"
+                (tw, th_px), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.32, 1)
+                ty = max(th_px + 4, y1 - 3)
+                cv2.putText(ann, label, (x1 + 2, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.32, dim_col, 1, cv2.LINE_AA)
+            else:
+                color = CLASS_COLORS.get(cls_name, (200, 220, 255))
+                cv2.rectangle(ann, (x1, y1), (x2, y2), color, 2)
+                extra = " [CUT-IN]" if gate_status == "CUT_IN_PREDICTED" else (f" [{int(v_safe_kmh)}k]" if v_safe_kmh is not None and req_decel > 0 else "")
+                label = f"#{tid} {nice_name} {z_m:.0f}m{extra}"
+                (tw, th_px), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
+                ty = max(th_px + 4, y1 - 3)
+                cv2.rectangle(ann, (x1, ty - th_px - 4), (x1 + tw + 6, ty + 2), (12, 16, 26), -1)
+                cv2.putText(ann, label, (x1 + 3, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.36, color, 1, cv2.LINE_AA)
 
         annotated_frames.append(ann)
         frames_out.append(
             FramePerception(
                 frame_idx=frame_idx,
                 timestamp_s=round(t_s, 3),
-                ego_speed_mps=12.8,
+                ego_speed_mps=round(ego_speed_mps, 2),
                 rain_intensity=round(rain_est, 2),
                 glare_index=round(glare_ratio, 2),
                 lane_visibility=round(lane_vis, 2),

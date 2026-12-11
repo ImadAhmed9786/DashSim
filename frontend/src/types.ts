@@ -72,14 +72,24 @@ export interface Stage1Result {
   execution_provider?: string;
   horizon_ratio_used?: number;
   safety_supervisor_summary?: {
+    ego_speed_kmh?: number;
+    corridor_half_width_m?: number;
+    dynamic_z_max_m?: number;
     rejected_flat_shadows: number;
+    ignored_static_side?: number;
+    out_of_range_ignored?: number;
+    cut_in_alerts?: number;
     puddle_speed_caps: number;
     pothole_brake_guards: number;
     bump_pre_decels: number;
     small_object_avoids: number;
     aeb_emergencies: number;
+    speed_safe_no_brake_count?: number;
+    active_decel_events?: number;
+    max_required_decel_mps2?: number;
     min_ttc_s: number;
     recommended_max_speed_kmh: number;
+    hud_status?: string;
   };
   tracks: TrajectoryTrack[];
   dominant_event: string;
