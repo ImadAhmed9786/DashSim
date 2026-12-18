@@ -11,6 +11,35 @@ import numpy as np
 EGO_CORRIDOR_HALF_WIDTH_M = 1.25  # 1.85m passenger car + 0.35m buffer each side
 CUT_IN_HORIZON_S = 2.5
 STATIC_LATERAL_VX_THRESH_MPS = 0.20
+MAX_COMFORT_HAZARD_DECEL_MPS2 = 3.5
+MAX_JERK_MPS3 = 12.0
+SUSPENSION_UNLOAD_DIST_M = 2.2
+REAR_DRAFT_DIST_M = 14.0
+REAR_DRAFT_TTC_S = 2.0
+DRIVER_REACTION_S = 0.90
+
+
+def evaluate_rear_drafting(
+    rear_dist_m: float | None,
+    rear_closing_mps: float = 0.0,
+    friction_mu: float = 0.78,
+) -> tuple[bool, float, float]:
+    """
+    Evaluates Rear Camera tailgating/drafting risk and computes maximum ego braking
+    the follower can safely absorb without rear-ending the ego vehicle.
+    Returns (is_drafting, rear_ttc_s, a_rear_safe_mps2).
+    """
+    max_grip = min(8.5, max(0.30, friction_mu) * 9.81)
+    if rear_dist_m is None or rear_dist_m > 45.0:
+        return False, 9.9, round(max_grip, 2)
+
+    rear_ttc = round(float(rear_dist_m) / max(0.8, float(rear_closing_mps)), 2)
+    is_drafting = (rear_dist_m <= REAR_DRAFT_DIST_M) or (rear_ttc <= REAR_DRAFT_TTC_S)
+    if not is_drafting:
+        return False, rear_ttc, round(max_grip, 2)
+
+    a_rear_safe = float(np.clip((rear_dist_m - 2.0) / (2.0 * DRIVER_REACTION_S), 1.4, min(4.2, max_grip * 0.65)))
+    return True, rear_ttc, round(a_rear_safe, 2)
 
 
 def compute_dynamic_lookahead_zmax(v_kmh: float) -> float:
@@ -61,18 +90,25 @@ def compute_safe_speed_decision(
     v_ego_kmh: float,
     ttc_s: float = 9.9,
     ttc_trigger_s: float = 1.35,
+    friction_mu: float = 0.78,
+    rear_dist_m: float | None = None,
+    rear_closing_mps: float = 0.0,
+    left_orvm_clear: bool = True,
+    right_orvm_clear: bool = True,
+    prev_decel_mps2: float | None = None,
+    dt_s: float = 0.067,
 ) -> tuple[float | None, float, str, str]:
     """
-    Computes depth/hazard-based safe traversal speed (V_safe) and conditional braking deceleration:
-      - Deep Pothole (depth >= 15 cm): V_safe = 12 km/h
-      - Moderate Pothole (6-14 cm): V_safe = 25 km/h
-      - Speed Bump (>= 8 cm): V_safe = 18 km/h
-      - Water Puddle (1.5-5 cm reflective): V_safe = 30 km/h
-      - Small Solid Object (rock / toy_object >= 10 cm): V_safe = 0 km/h (stop / micro-steer)
+    Computes depth/hazard-based safe traversal speed (V_safe) and mechanically realistic braking:
+      - Enforces physical tire-road traction limit min(8.5, mu * 9.81) & hydraulic jerk ramp
+      - Caps non-lethal surface-hazard decel to 3.5 m/s^2 (never panic-slams for potholes/puddles)
+      - Releases brakes right before pothole lip (<= 2.2m) so front suspension extends cleanly
+      - Suppresses hard braking when a car is drafting behind, triggering ORVM-cleared straddle
     Returns (v_safe_kmh, required_decel_mps2, action_code, reason_tag).
     """
     v_safe: float | None = None
     tag = "MONITOR"
+    is_surface_hazard = class_name in ("pothole", "puddle", "speed_bump", "unmarked_speed_breaker")
 
     depth_abs = abs(float(elevation_cm))
     if class_name == "pothole":
@@ -98,11 +134,39 @@ def compute_safe_speed_decision(
     if v_safe is None:
         return None, 0.0, "MONITOR", tag
 
-    if v_ego_kmh > v_safe:
-        req_decel = ((v_ego_kmh / 3.6) ** 2 - (v_safe / 3.6) ** 2) / (2.0 * max(z_m - 1.5, 0.5))
-        return v_safe, round(float(req_decel), 2), f"DECELERATE_TO_{int(v_safe)}_KMH", tag
+    if v_ego_kmh <= v_safe:
+        return v_safe, 0.0, "NO_ACTION_SPEED_SAFE", "CRUISE_SAFE"
 
-    return v_safe, 0.0, "NO_ACTION_SPEED_SAFE", "CRUISE_SAFE"
+    # Brake-release before pothole impact so front struts do not bottom out compressed
+    if class_name == "pothole" and z_m <= SUSPENSION_UNLOAD_DIST_M:
+        return v_safe, 0.0, "UNLOAD_SUSPENSION_OVER_LIP", "SUSPENSION_UNLOAD"
+
+    max_grip_decel = min(8.5, max(0.30, friction_mu) * 9.81)
+    raw_decel = ((v_ego_kmh / 3.6) ** 2 - (v_safe / 3.6) ** 2) / (2.0 * max(z_m - 1.5, 0.5))
+    req_decel = min(raw_decel, max_grip_decel)
+
+    is_drafting, _, a_rear_safe = evaluate_rear_drafting(rear_dist_m, rear_closing_mps, friction_mu)
+    action_code = f"DECELERATE_TO_{int(v_safe)}_KMH"
+
+    if is_surface_hazard:
+        req_decel = min(req_decel, MAX_COMFORT_HAZARD_DECEL_MPS2)
+        if is_drafting:
+            req_decel = min(req_decel, a_rear_safe)
+            if left_orvm_clear or right_orvm_clear:
+                action_code = "DRAFT_GUARD_STRADDLE"
+                tag = "ORVM_STRADDLE_TAILGATER_SAFE"
+            else:
+                action_code = "TAILGATER_BRAKE_CAP"
+                tag = "REAR_DRAFT_CAPPED"
+    elif is_drafting and (left_orvm_clear or right_orvm_clear) and class_name in ("toy_object", "small_rock"):
+        req_decel = min(req_decel, a_rear_safe)
+        action_code = "ORVM_CLEARED_SWERVE"
+        tag = "ORVM_MICRO_SWERVE"
+
+    if prev_decel_mps2 is not None and dt_s > 0.0:
+        req_decel = min(req_decel, prev_decel_mps2 + MAX_JERK_MPS3 * dt_s)
+
+    return v_safe, round(float(max(0.0, req_decel)), 2), action_code, tag
 
 
 @dataclass
@@ -255,6 +319,17 @@ class SafetySupervisor:
     aeb_emergencies: int = 0
     speed_safe_no_brake_count: int = 0
     active_decel_events: int = 0
+    tailgater_drafting_events: int = 0
+    straddle_maneuvers: int = 0
+    suspension_unload_releases: int = 0
+    rear_min_dist_m: float = 99.0
+    rear_safe_decel_cap_mps2: float = 8.5
+    prev_decel_mps2: float = 0.0
+    friction_mu: float = 0.78
+    rear_dist_m: float | None = None
+    rear_closing_mps: float = 0.0
+    left_orvm_clear: bool = True
+    right_orvm_clear: bool = True
     max_required_decel_mps2: float = 0.0
     min_ttc_s: float = 9.9
     recommended_max_speed_kmh: float = 80.0
@@ -268,6 +343,26 @@ class SafetySupervisor:
     def record_rejected_shadow(self) -> None:
         self.rejected_flat_shadows += 1
 
+    def update_surround_context(
+        self,
+        rear_dist_m: float | None = None,
+        rear_closing_mps: float = 0.0,
+        left_orvm_clear: bool = True,
+        right_orvm_clear: bool = True,
+        friction_mu: float = 0.78,
+    ) -> None:
+        self.rear_dist_m = rear_dist_m
+        self.rear_closing_mps = rear_closing_mps
+        self.left_orvm_clear = left_orvm_clear
+        self.right_orvm_clear = right_orvm_clear
+        self.friction_mu = friction_mu
+        is_draft, _, a_safe = evaluate_rear_drafting(rear_dist_m, rear_closing_mps, friction_mu)
+        if rear_dist_m is not None:
+            self.rear_min_dist_m = min(self.rear_min_dist_m, round(rear_dist_m, 1))
+        if is_draft:
+            self.tailgater_drafting_events += 1
+            self.rear_safe_decel_cap_mps2 = min(self.rear_safe_decel_cap_mps2, a_safe)
+
     def evaluate_object(
         self,
         frame_idx: int,
@@ -279,6 +374,7 @@ class SafetySupervisor:
         ego_speed_mps: float,
         elevation_cm: float = 0.0,
         ttc_trigger_s: float = 1.35,
+        dt_s: float = 0.067,
     ) -> tuple[str, str, bool, float | None, float]:
         """Returns (action_code, gate_status, is_active_threat, v_safe_kmh, required_decel_mps2)."""
         v_ego_kmh = ego_speed_mps * 3.6
@@ -303,12 +399,30 @@ class SafetySupervisor:
             self.min_ttc_s = min(self.min_ttc_s, ttc)
 
         v_safe, req_decel, action, reason_tag = compute_safe_speed_decision(
-            class_name, elevation_cm, z_m, v_ego_kmh, ttc_s=ttc, ttc_trigger_s=ttc_trigger_s
+            class_name,
+            elevation_cm,
+            z_m,
+            v_ego_kmh,
+            ttc_s=ttc,
+            ttc_trigger_s=ttc_trigger_s,
+            friction_mu=self.friction_mu,
+            rear_dist_m=self.rear_dist_m,
+            rear_closing_mps=self.rear_closing_mps,
+            left_orvm_clear=self.left_orvm_clear,
+            right_orvm_clear=self.right_orvm_clear,
+            prev_decel_mps2=self.prev_decel_mps2,
+            dt_s=dt_s,
         )
+
+        if action == "UNLOAD_SUSPENSION_OVER_LIP":
+            self.suspension_unload_releases += 1
+        elif action in ("DRAFT_GUARD_STRADDLE", "ORVM_CLEARED_SWERVE"):
+            self.straddle_maneuvers += 1
 
         if v_safe is not None:
             if req_decel > 0.0:
                 self.active_decel_events += 1
+                self.prev_decel_mps2 = req_decel
                 self.max_required_decel_mps2 = max(self.max_required_decel_mps2, req_decel)
                 self.recommended_max_speed_kmh = min(self.recommended_max_speed_kmh, v_safe)
                 if class_name == "puddle":
@@ -323,6 +437,7 @@ class SafetySupervisor:
                     self.aeb_emergencies += 1
             else:
                 self.speed_safe_no_brake_count += 1
+                self.prev_decel_mps2 = max(0.0, self.prev_decel_mps2 - MAX_JERK_MPS3 * dt_s)
 
         if action != "MONITOR" and len(self.events) < 28:
             self.events.append(
@@ -363,6 +478,11 @@ class SafetySupervisor:
             "aeb_emergencies": self.aeb_emergencies,
             "speed_safe_no_brake_count": self.speed_safe_no_brake_count,
             "active_decel_events": self.active_decel_events,
+            "tailgater_drafting_events": self.tailgater_drafting_events,
+            "straddle_maneuvers": self.straddle_maneuvers,
+            "suspension_unload_releases": self.suspension_unload_releases,
+            "rear_min_dist_m": round(self.rear_min_dist_m, 1) if self.rear_min_dist_m < 90.0 else None,
+            "rear_safe_decel_cap_mps2": round(self.rear_safe_decel_cap_mps2, 2),
             "max_required_decel_mps2": round(self.max_required_decel_mps2, 2),
             "min_ttc_s": round(self.min_ttc_s, 2),
             "recommended_max_speed_kmh": round(self.recommended_max_speed_kmh, 1),

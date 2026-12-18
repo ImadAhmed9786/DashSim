@@ -1034,6 +1034,30 @@ def run_stage1_perception(
         potholes_here = 0
         bumps_here = 0
 
+        # Extract Rear-Cam drafting vehicle & L/R ORVM blind-spot occupancy before evaluating Front hazards
+        rear_dist_m = None
+        rear_closing_mps = 0.0
+        left_orvm_clear = True
+        right_orvm_clear = True
+        if is_4cam:
+            for tid_s, bbox_s, cls_s, _, cam_s in tracked:
+                if cam_s == "REAR" and cls_s not in SMALL_AND_ROAD_CLASSES:
+                    _, rz_m = _pixel_to_3d(((bbox_s[0] + bbox_s[2]) * 0.5) % qw, max(qh * 0.46, bbox_s[3] % qh), qw, qh, cur_horizon_ratio)
+                    if rear_dist_m is None or rz_m < rear_dist_m:
+                        rear_dist_m = rz_m
+                        if tid_s in prev_positions:
+                            rear_closing_mps = max(0.0, -prev_positions[tid_s][3])
+                elif cam_s == "L-ORVM" and cls_s not in SMALL_AND_ROAD_CLASSES:
+                    _, lz_m = _pixel_to_3d(((bbox_s[0] + bbox_s[2]) * 0.5) % qw, max(qh * 0.46, bbox_s[3] % qh), qw, qh, cur_horizon_ratio)
+                    if lz_m < 11.0:
+                        left_orvm_clear = False
+                elif cam_s == "R-ORVM" and cls_s not in SMALL_AND_ROAD_CLASSES:
+                    _, rz_m = _pixel_to_3d(((bbox_s[0] + bbox_s[2]) * 0.5) % qw, max(qh * 0.46, bbox_s[3] % qh), qw, qh, cur_horizon_ratio)
+                    if rz_m < 11.0:
+                        right_orvm_clear = False
+        friction_est = 0.54 if rain_est > 0.58 else 0.78
+        supervisor.update_surround_context(rear_dist_m, rear_closing_mps, left_orvm_clear, right_orvm_clear, friction_est)
+
         for tid, bbox, cls_name, conf, cam_lbl in tracked:
             if is_4cam:
                 local_cx = ((bbox[0] + bbox[2]) * 0.5) % qw
@@ -1066,17 +1090,26 @@ def run_stage1_perception(
             else:
                 elev_cm = 0.0
 
-            action_code, gate_status, is_active_threat, v_safe_kmh, req_decel = supervisor.evaluate_object(
-                frame_idx,
-                cls_name,
-                x_m,
-                z_m,
-                vx,
-                vz,
-                ego_speed_mps,
-                elevation_cm=elev_cm,
-                ttc_trigger_s=ttc_trigger_s,
-            )
+            if cam_lbl == "FRONT":
+                action_code, gate_status, is_active_threat, v_safe_kmh, req_decel = supervisor.evaluate_object(
+                    frame_idx,
+                    cls_name,
+                    x_m,
+                    z_m,
+                    vx,
+                    vz,
+                    ego_speed_mps,
+                    elevation_cm=elev_cm,
+                    ttc_trigger_s=ttc_trigger_s,
+                    dt_s=dt_step,
+                )
+            else:
+                # Non-front cameras (REAR / L-ORVM / R-ORVM) inform drafting & blind-spot state
+                is_draft_tag = cam_lbl == "REAR" and cls_name not in SMALL_AND_ROAD_CLASSES and z_m <= 14.0
+                action_code = "DRAFTING_REAR" if is_draft_tag else f"{cam_lbl}_SURROUND"
+                gate_status = "REAR_DRAFT" if is_draft_tag else cam_lbl
+                is_active_threat = is_draft_tag or (cam_lbl in ("L-ORVM", "R-ORVM") and z_m < 11.0 and cls_name not in SMALL_AND_ROAD_CLASSES)
+                v_safe_kmh, req_decel = None, 0.0
             if gate_status == "CUT_IN_PREDICTED":
                 lane_cut_risk = max(lane_cut_risk, 0.88)
 
@@ -1143,7 +1176,23 @@ def run_stage1_perception(
             else:
                 color = CLASS_COLORS.get(cls_name, (200, 220, 255))
                 cv2.rectangle(ann, (x1, y1), (x2, y2), color, 2)
-                extra = " [CUT-IN]" if gate_status == "CUT_IN_PREDICTED" else (f" [{int(v_safe_kmh)}k]" if v_safe_kmh is not None and req_decel > 0 else "")
+                extra = (
+                    " [DRAFTING!]"
+                    if gate_status == "REAR_DRAFT"
+                    else (
+                        " [STRADDLE]"
+                        if action_code == "DRAFT_GUARD_STRADDLE"
+                        else (
+                            " [UNLOAD]"
+                            if action_code == "UNLOAD_SUSPENSION_OVER_LIP"
+                            else (
+                                " [CUT-IN]"
+                                if gate_status == "CUT_IN_PREDICTED"
+                                else (f" [{int(v_safe_kmh)}k]" if v_safe_kmh is not None and req_decel > 0 else "")
+                            )
+                        )
+                    )
+                )
                 label = f"#{tid} {nice_name} {z_m:.0f}m{extra}"
                 (tw, th_px), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
                 ty = max(th_px + 4, y1 - 3)

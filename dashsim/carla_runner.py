@@ -157,6 +157,7 @@ def simulate_variation_closed_loop(
     impact_speed_kmh = 0.0
     min_ttc = 99.0
     min_dist = 99.0
+    ego_decel = 0.0
     telemetry: list[dict[str, float | str]] = []
 
     cut_in_start_t = 0.75
@@ -223,10 +224,11 @@ def simulate_variation_closed_loop(
             aeb_trigger_time = round(t, 2)
             aeb_latency_ms = round((t - first_hazard_time) * 1000.0, 1)
 
-        # Ego longitudinal dynamics (traction-limited braking)
+        # Ego longitudinal dynamics (traction-limited braking with hydraulic jerk ramp)
         if aeb_triggered:
             max_decel = min(8.6, variation.asphalt_friction_mu * 9.81)
-            ego_v = max(0.0, ego_v - max_decel * dt)
+            ego_decel = min(max_decel, ego_decel + 16.0 * dt)
+            ego_v = max(0.0, ego_v - ego_decel * dt)
         ego_z += ego_v * dt
 
         # Suspension compression/bounce from pothole & unmarked speed breaker at s~18m & s~26m

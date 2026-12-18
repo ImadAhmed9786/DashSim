@@ -740,6 +740,10 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
                       </span>
                       <span className="pill ok">Static Side Ignored: {sup.ignored_static_side ?? 0}</span>
                       <span className="pill ok">Shadow/Tar Rejected: {sup.rejected_flat_shadows}</span>
+                      <span className="pill warn">
+                        Rear Draft Cap: {sup.rear_safe_decel_cap_mps2 ?? 8.5} m/s² ({sup.tailgater_drafting_events ?? 0} events)
+                      </span>
+                      <span className="pill ok">ORVM Straddles: {sup.straddle_maneuvers ?? 0} | Unloads: {sup.suspension_unload_releases ?? 0}</span>
                       <span className="pill warn">Puddle Speed Caps: {sup.puddle_speed_caps}</span>
                       <span className="pill danger">Pothole Brake Guards: {sup.pothole_brake_guards}</span>
                       <span className="pill">Cut-Ins: {sup.cut_in_alerts ?? 0} | Min TTC: {sup.min_ttc_s}s</span>

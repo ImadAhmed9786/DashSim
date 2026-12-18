@@ -86,6 +86,11 @@ export interface Stage1Result {
     aeb_emergencies: number;
     speed_safe_no_brake_count?: number;
     active_decel_events?: number;
+    tailgater_drafting_events?: number;
+    straddle_maneuvers?: number;
+    suspension_unload_releases?: number;
+    rear_min_dist_m?: number | null;
+    rear_safe_decel_cap_mps2?: number;
     max_required_decel_mps2?: number;
     min_ttc_s: number;
     recommended_max_speed_kmh: number;

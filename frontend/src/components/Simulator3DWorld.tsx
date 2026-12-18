@@ -85,6 +85,7 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [adasMode, setAdasMode] = useState<"dashsim" | "oem">("dashsim");
+  const [tailgaterDrafting, setTailgaterDrafting] = useState<boolean>(true);
   const [camPreset, setCamPreset] = useState<"chase" | "hood" | "top">("chase");
   const [playing, setPlaying] = useState<boolean>(true);
   const [yaw, setYaw] = useState<number>(0.16);
@@ -145,13 +146,20 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
     const timer = window.setInterval(() => {
       const s = simRef.current;
       if (playing) {
-        // Compute Ego-Corridor Path Gating & Severity-Based Safe Speed Limits inside the 3D world
+        // Compute Ego-Corridor Path Gating, Mechanical Grip/Jerk Limits & Rear-Cam Drafting Guard
         const zMaxM = Math.max(15.0, (s.speedKmh * s.speedKmh) / 140.0 + 12.0);
+        const maxGripDecel = 7.65;
+        const maxHazardComfortDecel = 3.5;
+        const rearDistM = tailgaterDrafting ? 6.5 : 40.0;
+        const aRearSafe = tailgaterDrafting ? Math.max(1.4, Math.min(2.6, (rearDistM - 2.0) / 1.8)) : maxGripDecel;
+
         let targetSpeed = baseSpeedKmh;
         let targetX = 0.0;
         let maxReqDecel = 0.0;
         let minVSafeActive: number | null = null;
         let staticSideCount = 0;
+        let straddling = false;
+        let unloading = false;
         const alerts: Array<{ label: string; action: string; dist: number; kind: string; vSafe: number | null; decel: number }> = [];
 
         for (const obj of objects) {
@@ -171,6 +179,8 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
           const detected = adasMode === "dashsim" ? obj.dashsim_detected : obj.oem_detected;
           if (!detected) continue;
 
+          const isSurfaceHazard = obj.kind === "pothole" || obj.kind === "speed_bump" || obj.kind === "puddle";
+
           // Severity-based Safe Traversal Speed Limit (V_safe)
           let vSafe: number | null = null;
           if (obj.kind === "pothole") {
@@ -188,21 +198,49 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
           let reqDecel = 0.0;
           let actionText = obj.adas_action;
           if (adasMode === "dashsim" && vSafe !== null) {
-            if (obj.kind === "toy_object" || obj.kind === "small_rock") {
+            if (obj.kind === "pothole" && dist <= 2.2 && s.speedKmh > vSafe) {
+              // Release brake right before pothole lip so front suspension extends cleanly
+              unloading = true;
+              actionText = "UNLOAD_SUSPENSION_OVER_LIP";
+            } else if (obj.kind === "toy_object" || obj.kind === "small_rock") {
               if (relX < 0.95) {
                 targetX = obj.x_m >= s.egoX ? -0.68 : 0.68;
+                straddling = true;
               }
               if (s.speedKmh > vSafe) {
-                reqDecel = ((s.speedKmh / 3.6) ** 2 - (vSafe / 3.6) ** 2) / (2.0 * Math.max(dist - 1.5, 0.5));
-                targetSpeed = Math.min(targetSpeed, 22.0); // Micro-steer + slow safely
-                actionText = `MICRO-STEER / DECEL (${reqDecel.toFixed(1)} m/s²)`;
+                const rawD = ((s.speedKmh / 3.6) ** 2 - (vSafe / 3.6) ** 2) / (2.0 * Math.max(dist - 1.5, 0.5));
+                reqDecel = Math.min(rawD, tailgaterDrafting ? aRearSafe : maxGripDecel);
+                targetSpeed = Math.min(targetSpeed, tailgaterDrafting ? 30.0 : 22.0);
+                actionText = tailgaterDrafting
+                  ? `ORVM_CLEARED_SWERVE (-${reqDecel.toFixed(1)} m/s²)`
+                  : `MICRO-STEER / DECEL (-${reqDecel.toFixed(1)} m/s²)`;
               } else {
                 actionText = "NO_ACTION_SPEED_SAFE";
               }
             } else if (s.speedKmh > vSafe) {
-              reqDecel = ((s.speedKmh / 3.6) ** 2 - (vSafe / 3.6) ** 2) / (2.0 * Math.max(dist - 1.5, 0.5));
-              targetSpeed = Math.min(targetSpeed, vSafe);
-              actionText = `DECELERATE_TO_${vSafe}_KMH (-${reqDecel.toFixed(1)} m/s²)`;
+              const rawD = ((s.speedKmh / 3.6) ** 2 - (vSafe / 3.6) ** 2) / (2.0 * Math.max(dist - 1.5, 0.5));
+              reqDecel = Math.min(rawD, maxGripDecel);
+              if (isSurfaceHazard) {
+                reqDecel = Math.min(reqDecel, maxHazardComfortDecel);
+                if (tailgaterDrafting) {
+                  reqDecel = Math.min(reqDecel, aRearSafe);
+                  if (obj.kind === "pothole" && Math.abs(obj.x_m) < 0.85) {
+                    targetX = obj.x_m >= 0 ? -0.48 : 0.48;
+                    straddling = true;
+                    actionText = `DRAFT_GUARD_STRADDLE (-${reqDecel.toFixed(1)} m/s²)`;
+                  } else {
+                    actionText = `TAILGATER_BRAKE_CAP (-${reqDecel.toFixed(1)} m/s²)`;
+                  }
+                  // Cap slowdown gently to avoid rear-end crash
+                  targetSpeed = Math.min(targetSpeed, Math.max(vSafe, s.speedKmh - reqDecel * 3.6 * 0.45));
+                } else {
+                  targetSpeed = Math.min(targetSpeed, vSafe);
+                  actionText = `DECELERATE_TO_${vSafe}_KMH (-${reqDecel.toFixed(1)} m/s²)`;
+                }
+              } else {
+                targetSpeed = Math.min(targetSpeed, vSafe);
+                actionText = `AEB_GRIP_CLAMPED (-${reqDecel.toFixed(1)} m/s²)`;
+              }
               maxReqDecel = Math.max(maxReqDecel, reqDecel);
               minVSafeActive = minVSafeActive === null ? vSafe : Math.min(minVSafeActive, vSafe);
             } else {
@@ -216,9 +254,13 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
         const hudStatus =
           adasMode === "oem"
             ? "STANDARD OEM — ROAD HAZARDS UNPROTECTED"
-            : maxReqDecel > 0.05 && minVSafeActive !== null
-              ? `DECELERATING TO ${minVSafeActive} KM/H (-${maxReqDecel.toFixed(2)} m/s²)`
-              : "SPEED SAFE — NO BRAKING NEEDED";
+            : unloading
+              ? "UNLOAD SUSPENSION OVER LIP (0.0 m/s²)"
+              : straddling && tailgaterDrafting
+                ? `DRAFT GUARD: ORVM STRADDLE (CAP -${aRearSafe.toFixed(1)} m/s²)`
+                : maxReqDecel > 0.05 && minVSafeActive !== null
+                  ? `DECEL TO ${minVSafeActive} KM/H (-${maxReqDecel.toFixed(2)} m/s²)`
+                  : "SPEED SAFE — NO BRAKING NEEDED";
 
         s.targetSpeedKmh = targetSpeed;
         s.hudBanner = hudStatus;
@@ -491,6 +533,27 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
         }
       }
 
+      // Draw Rear-Cam Tailgating / Drafting Car (when enabled)
+      if (tailgaterDrafting && camPreset !== "hood") {
+        const tz = ez - 6.5;
+        drawQuad(
+          [
+            [-0.85, 0.25, tz],
+            [0.85, 0.25, tz],
+            [0.85, 1.35, tz],
+            [-0.85, 1.35, tz],
+          ],
+          "rgba(245, 158, 11, 0.85)",
+          "#fde047"
+        );
+        const pTail = proj(0, 1.55, tz);
+        if (pTail) {
+          ctx.fillStyle = "#fde047";
+          ctx.font = "bold 10px monospace";
+          ctx.fillText("TAILGATER (6.5m)", pTail.sx - 44, pTail.sy - 6);
+        }
+      }
+
       // Draw Ego 3D Car (unless in hood cam)
       if (camPreset !== "hood") {
         // Body
@@ -544,7 +607,7 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
     }, 50);
 
     return () => window.clearInterval(timer);
-  }, [objects, adasMode, camPreset, playing, yaw, pitch, baseSpeedKmh]);
+  }, [objects, adasMode, tailgaterDrafting, camPreset, playing, yaw, pitch, baseSpeedKmh]);
 
   return (
     <div>
@@ -566,7 +629,14 @@ export const Simulator3DWorld: React.FC<Props> = ({ worldObjects, baseSpeedKmh }
           </button>
         </div>
 
-        <div style={{ display: "flex", gap: 6 }}>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <button
+            className={`pill ${tailgaterDrafting ? "warn" : ""}`}
+            style={{ cursor: "pointer" }}
+            onClick={() => setTailgaterDrafting((t) => !t)}
+          >
+            {tailgaterDrafting ? "Rear Tailgater: ON (6.5m)" : "Rear Tailgater: OFF"}
+          </button>
           {(["chase", "hood", "top"] as const).map((mode) => (
             <button
               key={mode}
