@@ -100,6 +100,51 @@ export interface BatchProject {
   error: string | null;
 }
 
+export interface TrafficSegmentLive {
+  segment_id: string;
+  seq_idx: number;
+  name: string;
+  start_lat: number;
+  start_lon: number;
+  end_lat: number;
+  end_lon: number;
+  mid_lat: number;
+  mid_lon: number;
+  is_flyover: boolean;
+  free_flow_speed_kmh: number;
+  live_speed_kmh: number;
+  speed_ratio_pct: number;
+  status: "FREE_FLOW" | "MODERATE" | "HEAVY" | "GRIDLOCK";
+  active_devices: number;
+  ping_count: number;
+  offline_tower_matches: number;
+  avg_wifi_ble_count: number;
+  bump_spikes: number;
+  vision_pcu_score: number;
+  vision_vehicle_count: number;
+  vision_pcu_breakdown: Record<string, number>;
+  fused_density_score: number;
+  hazard: { hazard_type: string; severity: string; depth_cm: number } | null;
+  bottleneck_reason: string | null;
+  cell_towers: Array<{ cid: number; lac: number; mcc: number; mnc: number; ref_dbm: number }>;
+  wifi_bssid_count: number;
+}
+
+export interface LiveTrafficResponse {
+  corridor_id: string;
+  corridor_name: string;
+  city: string;
+  window_s: number;
+  updated_at: number;
+  overall_status: "FREE_FLOW" | "MODERATE" | "HEAVY" | "GRIDLOCK";
+  avg_speed_kmh: number;
+  total_active_devices: number;
+  total_offline_tower_matches: number;
+  bottleneck_segments: number;
+  status_counts: Record<string, number>;
+  segments: TrafficSegmentLive[];
+}
+
 export interface RoadSurfaceAnomaly {
   anomaly_id: string;
   kind: string;

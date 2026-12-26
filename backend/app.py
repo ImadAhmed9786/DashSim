@@ -17,7 +17,7 @@ from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -25,6 +25,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from dashsim.adversarial_marl import run_stage3_adversarial_marl
 from dashsim.audit_export import export_executive_pdf, export_hazards_csv, export_hazards_geojson
 from dashsim.carla_runner import run_stage4_stress_test
+from dashsim.corridor_tracker import CorridorTracker, DEFAULT_CORRIDOR_ID
 from dashsim.gps_telemetry import parse_gps_file
 from dashsim.hardware import probe_hardware_status
 from dashsim.perception import run_stage1_perception
@@ -47,6 +48,8 @@ JOBS: dict[str, dict[str, Any]] = {}
 LATEST_JOB_ID: str | None = None
 BATCH_PROJECTS: dict[str, dict[str, Any]] = {}
 LATEST_BATCH_ID: str | None = None
+CORRIDOR_TRACKER = CorridorTracker()
+MOBILE_LOGGER_HTML = Path(__file__).resolve().parent.parent / "dashsim" / "mobile_logger.html"
 
 
 def _auth_is_enabled() -> bool:
@@ -459,6 +462,43 @@ async def get_latest_batch(_: Request) -> JSONResponse:
     return JSONResponse({"batch": BATCH_PROJECTS[LATEST_BATCH_ID]})
 
 
+async def traffic_ping(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    pings = body.get("pings") if isinstance(body, dict) and "pings" in body else (body if isinstance(body, list) else [body])
+    result = CORRIDOR_TRACKER.ingest_pings(pings)
+    return JSONResponse(result)
+
+
+async def traffic_live(request: Request) -> JSONResponse:
+    corridor_id = request.query_params.get("corridor_id", DEFAULT_CORRIDOR_ID)
+    window_s = float(request.query_params.get("window_s", "180"))
+    return JSONResponse(CORRIDOR_TRACKER.get_live_corridor_traffic(corridor_id=corridor_id, window_s=window_s))
+
+
+async def traffic_corridors(_: Request) -> JSONResponse:
+    return JSONResponse({"corridors": CORRIDOR_TRACKER.list_corridors()})
+
+
+async def traffic_calibrate(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON body"}, status_code=400)
+    observations = body.get("observations") if isinstance(body, dict) else body
+    if not isinstance(observations, list):
+        return JSONResponse({"error": "Expected observations list"}, status_code=400)
+    return JSONResponse(CORRIDOR_TRACKER.calibrate_from_telemetry(observations))
+
+
+async def mobile_logger_page(_: Request) -> HTMLResponse:
+    if MOBILE_LOGGER_HTML.exists():
+        return HTMLResponse(MOBILE_LOGGER_HTML.read_text(encoding="utf-8"))
+    return HTMLResponse("<h1>DashSim Mobile Logger not found</h1>", status_code=404)
+
+
 async def get_presets(_: Request) -> JSONResponse:
     return JSONResponse({"presets": [asdict(p) for p in PRESETS.values()]})
 
@@ -615,6 +655,11 @@ routes = [
     Route("/api/export/csv", export_csv, methods=["GET"]),
     Route("/api/export/geojson", export_geojson, methods=["GET"]),
     Route("/api/export/pdf", export_pdf, methods=["GET"]),
+    Route("/api/traffic/ping", traffic_ping, methods=["POST"]),
+    Route("/api/traffic/live", traffic_live, methods=["GET"]),
+    Route("/api/traffic/corridors", traffic_corridors, methods=["GET"]),
+    Route("/api/traffic/calibrate", traffic_calibrate, methods=["POST"]),
+    Route("/mobile-logger", mobile_logger_page, methods=["GET"]),
     WebSocketRoute("/ws/jobs/{job_id}", ws_job_stream),
     Mount("/artifacts", app=StaticFiles(directory=str(ARTIFACTS_DIR)), name="artifacts"),
     Mount("/clips", app=StaticFiles(directory=str(CLIPS_DIR)), name="clips"),

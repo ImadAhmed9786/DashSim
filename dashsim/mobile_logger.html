@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>DashSim Mobile Drive Mode Logger</title>
+  <style>
+    :root { --bg: #070b14; --card: #0f172a; --border: #1e293b; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --ok: #10b981; --warn: #f59e0b; --danger: #ef4444; }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 14px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .kpi { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+    .kbox { background: #070b14; border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+    .kval { font-size: 22px; font-weight: 700; color: var(--accent); margin-top: 2px; }
+    button { width: 100%; border: none; border-radius: 10px; padding: 13px; font-size: 15px; font-weight: 700; cursor: pointer; }
+    .btn-go { background: linear-gradient(135deg, #0284c7, #2563eb); color: #fff; }
+    .btn-stop { background: #dc2626; color: #fff; }
+    .btn-sec { background: #1e293b; color: #e2e8f0; margin-top: 8px; padding: 10px; font-size: 13px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+    input { width: 100%; background: #070b14; border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 8px; font-size: 13px; }
+    .pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #1e293b; }
+    .ok { background: rgba(16,185,129,.2); color: #6ee7b7; }
+    .warn { background: rgba(245,158,11,.2); color: #fcd34d; }
+    .danger { background: rgba(239,68,68,.2); color: #fca5a5; }
+    .log { font-family: monospace; font-size: 11px; color: #94a3b8; max-height: 120px; overflow-y: auto; white-space: pre-wrap; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <h1>DashSim Drive Mode</h1>
+      <span id="netBadge" class="pill ok">ONLINE</span>
+    </div>
+    <div class="muted">Crowdsourced GPS + Cell Tower + Accelerometer Bump Logger (Offline-Resilient)</div>
+    <div class="kpi">
+      <div class="kbox"><div class="muted">Live Speed</div><div class="kval" id="speedVal">0 km/h</div></div>
+      <div class="kbox"><div class="muted">Offline Queue</div><div class="kval" id="queueVal">0</div></div>
+      <div class="kbox"><div class="muted">Pings Sent</div><div class="kval" id="sentVal">0</div></div>
+      <div class="kbox"><div class="muted">Bump Spikes</div><div class="kval" id="bumpVal" style="color:#fcd34d;">0</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="muted">Optional Cell Tower / API Key (For Flyover Offline Matching)</div>
+    <div class="row">
+      <input id="cid" type="number" placeholder="Cell ID (e.g. 41002)" value="41002" />
+      <input id="lac" type="number" placeholder="LAC (e.g. 5120)" value="5120" />
+    </div>
+    <div class="row">
+      <input id="dbm" type="number" placeholder="Signal dBm (-78)" value="-78" />
+      <input id="apiKey" type="password" placeholder="API Key (optional)" />
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;">
+      <input id="flyoverSim" type="checkbox" style="width:auto;" /> Simulate Flyover (Drop GPS, Send Tower ID Only)
+    </label>
+  </div>
+
+  <div class="card">
+    <button id="toggleBtn" class="btn-go">Start Drive Logging</button>
+    <button id="bumpBtn" class="btn-sec">Log Manual Pothole Bump Spike</button>
+    <button id="flushBtn" class="btn-sec">Flush Offline Queue Now</button>
+    <div id="logBox" class="log">Ready. Tap "Start Drive Logging" while mounted in your car/bike.</div>
+  </div>
+
+  <script>
+    const QUEUE_KEY = "dashsim_offline_pings_v1";
+    const DEV_KEY = "dashsim_dev_hash_v1";
+    let deviceHash = localStorage.getItem(DEV_KEY);
+    if (!deviceHash) {
+      deviceHash = "mob_" + Math.random().toString(16).slice(2, 10);
+      localStorage.setItem(DEV_KEY, deviceHash);
+    }
+
+    let running = false;
+    let watchId = null;
+    let sentCount = 0;
+    let bumpCount = 0;
+    let lastAz = null;
+    let pendingSpike = false;
+
+    const loadQueue = () => { try { return JSON.parse(localStorage.getItem(QUEUE_KEY) || "[]"); } catch { return []; } };
+    const saveQueue = (q) => { localStorage.setItem(QUEUE_KEY, JSON.stringify(q.slice(-500))); document.getElementById("queueVal").textContent = String(q.length); };
+    const log = (msg) => {
+      const box = document.getElementById("logBox");
+      box.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + box.textContent.slice(0, 900);
+    };
+
+    const updateNet = () => {
+      const b = document.getElementById("netBadge");
+      if (navigator.onLine) { b.textContent = "ONLINE"; b.className = "pill ok"; }
+      else { b.textContent = "OFFLINE (CACHING)"; b.className = "pill warn"; }
+    };
+    window.addEventListener("online", () => { updateNet(); flushQueue(); });
+    window.addEventListener("offline", updateNet);
+    updateNet();
+    saveQueue(loadQueue());
+
+    async function flushQueue() {
+      const q = loadQueue();
+      if (!q.length || !navigator.onLine) return;
+      const apiKey = document.getElementById("apiKey").value.trim();
+      const headers = { "Content-Type": "application/json" };
+      if (apiKey) headers["X-API-Key"] = apiKey;
+      try {
+        const res = await fetch("/api/traffic/ping", { method: "POST", headers, body: JSON.stringify({ pings: q }) });
+        if (res.ok) {
+          const data = await res.json();
+          sentCount += q.length;
+          document.getElementById("sentVal").textContent = String(sentCount);
+          saveQueue([]);
+          log(`Flushed ${q.length} pings (accepted=${data.accepted}, offline_tower=${data.offline_matched})`);
+        }
+      } catch {
+        log(`Network unreachable — kept ${q.length} pings in localStorage.`);
+      }
+    }
+
+    function pushPing(lat, lon, speedKmh, heading) {
+      const flyover = document.getElementById("flyoverSim").checked;
+      const ping = {
+        device_hash: deviceHash,
+        ts: Date.now() / 1000,
+        lat: flyover ? null : lat,
+        lon: flyover ? null : lon,
+        speed_kmh: flyover ? null : speedKmh,
+        heading: heading || 0,
+        cid: Number(document.getElementById("cid").value) || 41002,
+        lac: Number(document.getElementById("lac").value) || 5120,
+        mcc: 404,
+        mnc: 45,
+        dbm: Number(document.getElementById("dbm").value) || -78,
+        wifi_count: Math.floor(2 + Math.random() * 6),
+        z_accel_spike: pendingSpike,
+      };
+      if (pendingSpike) { pendingSpike = false; bumpCount++; document.getElementById("bumpVal").textContent = String(bumpCount); }
+      document.getElementById("speedVal").textContent = `${Math.round(speedKmh || 0)} km/h`;
+      const q = loadQueue();
+      q.push(ping);
+      saveQueue(q);
+      flushQueue();
+    }
+
+    function onMotion(e) {
+      const az = e.accelerationIncludingGravity && e.accelerationIncludingGravity.z;
+      if (az == null) return;
+      if (lastAz != null && Math.abs(az - lastAz) > 3.2) {
+        pendingSpike = true;
+        log(`Z-axis bump spike detected (Δaz=${Math.abs(az - lastAz).toFixed(1)} m/s²)`);
+      }
+      lastAz = az;
+    }
+
+    document.getElementById("bumpBtn").onclick = () => {
+      pendingSpike = true;
+      pushPing(12.9302, 77.6790, 14.0, 42.0);
+    };
+    document.getElementById("flushBtn").onclick = flushQueue;
+
+    document.getElementById("toggleBtn").onclick = () => {
+      const btn = document.getElementById("toggleBtn");
+      if (!running) {
+        running = true;
+        btn.textContent = "Stop Drive Logging";
+        btn.className = "btn-stop";
+        if (window.DeviceMotionEvent) window.addEventListener("devicemotion", onMotion);
+        if (navigator.geolocation) {
+          watchId = navigator.geolocation.watchPosition(
+            (pos) => pushPing(pos.coords.latitude, pos.coords.longitude, (pos.coords.speed || 0) * 3.6, pos.coords.heading || 0),
+            (err) => { log(`GPS fallback (${err.message}) — sending Cell Tower ping.`); pushPing(null, null, null, 0); },
+            { enableHighAccuracy: true, maximumAge: 2000, timeout: 5000 }
+          );
+        } else {
+          log("Geolocation unavailable — sending Cell Tower pings only.");
+          pushPing(null, null, null, 0);
+        }
+      } else {
+        running = false;
+        btn.textContent = "Start Drive Logging";
+        btn.className = "btn-go";
+        if (watchId !== null && navigator.geolocation) navigator.geolocation.clearWatch(watchId);
+        window.removeEventListener("devicemotion", onMotion);
+        flushQueue();
+      }
+    };
+  </script>
+</body>
+</html>

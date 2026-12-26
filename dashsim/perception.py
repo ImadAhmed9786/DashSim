@@ -10,6 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from dashsim.corridor_tracker import CorridorTracker, compute_indian_pcu
 from dashsim.gps_telemetry import (
     GpsPoint,
     compute_route_distance_km,
@@ -1407,6 +1408,46 @@ def run_stage1_perception(
     penalty = (crit_cnt * 12.0 + med_cnt * 5.0 + low_cnt * 2.5) / max(0.35, distance_scanned_km * 1.8)
     road_health_score = round(max(12.0, min(100.0, 100.0 - penalty)), 1)
 
+    # Vision PCU Verification (Indian PCU weights: 2W=0.5, Auto=0.8, Car=1.0, Bus/Truck=2.5)
+    pcu_vals: list[float] = []
+    veh_counts: list[int] = []
+    pcu_agg_breakdown: dict[str, int] = {}
+    for fp in frames_out:
+        pcu_f, cnt_f, brk_f = compute_indian_pcu(fp.objects)
+        pcu_vals.append(pcu_f)
+        veh_counts.append(cnt_f)
+        for ck, cv in brk_f.items():
+            pcu_agg_breakdown[ck] = pcu_agg_breakdown.get(ck, 0) + cv
+    mean_pcu = round(sum(pcu_vals) / max(1, len(pcu_vals)), 2) if pcu_vals else 0.0
+    peak_pcu = round(max(pcu_vals), 2) if pcu_vals else 0.0
+    mean_veh = round(sum(veh_counts) / max(1, len(veh_counts)), 1) if veh_counts else 0.0
+    pcu_summary = {
+        "mean_pcu_score": mean_pcu,
+        "peak_pcu_score": peak_pcu,
+        "mean_vehicle_count": mean_veh,
+        "class_counts": pcu_agg_breakdown,
+    }
+    try:
+        tracker_db = CorridorTracker()
+        tracker_db.record_vision_hazards_and_pcu(
+            geotagged_hazards=[
+                {
+                    "hazard_type": h.hazard_type,
+                    "severity": h.severity,
+                    "depth_cm": h.depth_cm,
+                    "latitude": h.latitude,
+                    "longitude": h.longitude,
+                }
+                for h in geotagged_hazards
+            ],
+            gps_route=[pt.to_dict() for pt in resolved_gps],
+            pcu_score=peak_pcu,
+            vehicle_count=int(round(mean_veh)),
+            class_breakdown=pcu_agg_breakdown,
+        )
+    except Exception:
+        pass
+
     rig_label = (
         "4-Camera Car Rig (Front + Rear + Left ORVM + Right ORVM)"
         if is_4cam
@@ -1448,4 +1489,5 @@ def run_stage1_perception(
         geotagged_hazards=geotagged_hazards,
         road_health_score=road_health_score,
         distance_scanned_km=round(distance_scanned_km, 3),
+        pcu_density=pcu_summary,
     )

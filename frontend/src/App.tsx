@@ -17,6 +17,7 @@ import {
 import { CarlaReplayCanvas } from "./components/CarlaReplayCanvas";
 import { ClientAuditView } from "./components/ClientAuditView";
 import { GaussianSplatViewer } from "./components/GaussianSplatViewer";
+import { LiveTrafficPanel } from "./components/LiveTrafficPanel";
 import { Simulator3DWorld } from "./components/Simulator3DWorld";
 import type { BatchProject, ClipPreset, HardwareStatus, PipelineJob, VariationTestOutcome } from "./types";
 
@@ -37,7 +38,7 @@ export function App() {
   const [horizonAuto, setHorizonAuto] = useState<boolean>(true);
   const [horizonRatio, setHorizonRatio] = useState<number>(0.43);
   const [camViewMode, setCamViewMode] = useState<"compare" | "quad" | "front" | "rear" | "left" | "right">("compare");
-  const [appMode, setAppMode] = useState<"studio" | "audit">("studio");
+  const [appMode, setAppMode] = useState<"studio" | "audit" | "traffic">("studio");
   const [gpsFilePath, setGpsFilePath] = useState<string | null>(null);
   const [gpsLabel, setGpsLabel] = useState<string | null>(null);
   const [startLat, setStartLat] = useState<string>("12.9279");
@@ -286,6 +287,13 @@ export function App() {
               onClick={() => setAppMode("audit")}
             >
               Client Audit View
+            </button>
+            <button
+              className={`pill ${appMode === "traffic" ? "ok" : ""}`}
+              style={{ cursor: "pointer", border: "none", fontSize: 11.5 }}
+              onClick={() => setAppMode("traffic")}
+            >
+              Live Road Traffic
             </button>
           </div>
           {authEnabled && (
@@ -623,6 +631,8 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
               endLon={endLon}
               egoSpeedKmh={egoSpeedKmh}
             />
+          ) : appMode === "traffic" ? (
+            <LiveTrafficPanel apiKey={apiKey} />
           ) : (
             <>
           {/* 4-Stage Stepper */}

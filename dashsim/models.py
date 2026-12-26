@@ -149,6 +149,7 @@ class Stage1Result:
     geotagged_hazards: list[GeotaggedHazard] = field(default_factory=list)
     road_health_score: float = 100.0
     distance_scanned_km: float = 0.0
+    pcu_density: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
