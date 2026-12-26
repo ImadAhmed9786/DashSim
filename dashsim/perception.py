@@ -10,9 +10,17 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from dashsim.gps_telemetry import (
+    GpsPoint,
+    compute_route_distance_km,
+    extract_mp4_subtitle_gps,
+    interpolate_route_gps,
+    lookup_gps_at_time,
+)
 from dashsim.models import (
     DetectedObject3D,
     FramePerception,
+    GeotaggedHazard,
     RoadSurfaceAnomaly,
     Stage1Result,
     TrajectoryTrack,
@@ -863,6 +871,11 @@ def run_stage1_perception(
     horizon_ratio: float | None = None,
     ego_speed_kmh: float = 48.0,
     ttc_trigger_s: float = 1.35,
+    gps_track: list[GpsPoint] | None = None,
+    start_lat: float | None = None,
+    start_lon: float | None = None,
+    end_lat: float | None = None,
+    end_lon: float | None = None,
 ) -> Stage1Result:
     """
     Ingests a real or 4-camera dashcam video across its full duration (no 11s cropping when scan_full_video=True),
@@ -912,6 +925,7 @@ def run_stage1_perception(
     supervisor = SafetySupervisor(ego_speed_kmh=float(ego_speed_kmh))
     prev_positions: dict[int, tuple[float, float, float, float]] = {}
     track_history: dict[int, dict] = {}
+    hazard_best_capture: dict[int, dict] = {}
     seen_unique_by_class: dict[str, set[int]] = {}
     frames_out: list[FramePerception] = []
     raw_synced_frames: list[np.ndarray] = []
@@ -1199,6 +1213,27 @@ def run_stage1_perception(
                 cv2.rectangle(ann, (x1, ty - th_px - 4), (x1 + tw + 6, ty + 2), (12, 16, 26), -1)
                 cv2.putText(ann, label, (x1 + 3, ty - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.36, color, 1, cv2.LINE_AA)
 
+            # Record best-frame snapshot crop metadata for Geotagged Hazard Registry
+            if cls_name in SMALL_AND_ROAD_CLASSES:
+                area_norm = ((max(1, x2 - x1) * max(1, y2 - y1)) / float(max(1, width * height)))
+                snap_score = float(conf) * (1.0 + min(0.5, area_norm * 4.0))
+                prev_best = hazard_best_capture.get(tid)
+                if prev_best is None or snap_score > prev_best["score"]:
+                    pad_x, pad_y = max(14, int((x2 - x1) * 0.25)), max(12, int((y2 - y1) * 0.30))
+                    cx1, cy1_c = max(0, x1 - pad_x), max(0, y1 - pad_y)
+                    cx2, cy2_c = min(width, x2 + pad_x), min(height, y2 + pad_y)
+                    crop_img = ann[cy1_c:cy2_c, cx1:cx2]
+                    if crop_img.size > 0:
+                        hazard_best_capture[tid] = {
+                            "score": snap_score,
+                            "class_name": cls_name,
+                            "depth_cm": float(elev_cm),
+                            "timestamp_s": round(t_s, 2),
+                            "frame_idx": frame_idx,
+                            "confidence": round(float(conf), 2),
+                            "crop": crop_img.copy(),
+                        }
+
         annotated_frames.append(ann)
         frames_out.append(
             FramePerception(
@@ -1307,6 +1342,70 @@ def run_stage1_perception(
             ]
 
     unique_counts = {k: len(v) for k, v in seen_unique_by_class.items()}
+    clip_duration_s = round(frame_idx / max(1.0, effective_fps), 2)
+
+    # Resolve GPS telemetry: explicit track -> MP4 embedded subtitles -> interpolated Start/End route
+    resolved_gps = list(gps_track) if gps_track else extract_mp4_subtitle_gps(video_path)
+    if not resolved_gps:
+        s_lat = float(start_lat) if start_lat is not None else 12.9279
+        s_lon = float(start_lon) if start_lon is not None else 77.6762
+        e_lat = float(end_lat) if end_lat is not None else 12.9352
+        e_lon = float(end_lon) if end_lon is not None else 77.6850
+        resolved_gps = interpolate_route_gps(s_lat, s_lon, e_lat, e_lon, max(2.0, clip_duration_s), ego_speed_kmh)
+
+    distance_scanned_km = compute_route_distance_km(resolved_gps)
+    if distance_scanned_km <= 0.0:
+        distance_scanned_km = round((ego_speed_mps * clip_duration_s) / 1000.0, 4)
+
+    # Save cropped evidence snapshots & build Geotagged Hazard Registry
+    snap_dir = artifacts_dir / "snapshots"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    geotagged_hazards: list[GeotaggedHazard] = []
+    crit_cnt = med_cnt = low_cnt = 0
+
+    for tid, cap_info in sorted(hazard_best_capture.items(), key=lambda item: item[1]["timestamp_s"]):
+        raw_c = cap_info["class_name"]
+        d_cm = float(cap_info["depth_cm"])
+        if raw_c == "pothole":
+            if abs(d_cm) >= 15.0:
+                h_type, sev = "Deep Pothole", "Critical"
+                crit_cnt += 1
+            else:
+                h_type, sev = "Moderate Pothole", "Medium"
+                med_cnt += 1
+        elif raw_c == "puddle":
+            h_type, sev = "Hydroplaning Puddle", "Low"
+            low_cnt += 1
+        elif raw_c == "speed_bump":
+            h_type, sev = "Unmarked Speed Bump", "Medium"
+            med_cnt += 1
+        else:
+            h_type, sev = "Road Debris", "Critical"
+            crit_cnt += 1
+
+        lat, lon = lookup_gps_at_time(resolved_gps, float(cap_info["timestamp_s"]))
+        snap_file = snap_dir / f"{clip_id}_track_{tid}.jpg"
+        cv2.imwrite(str(snap_file), cap_info["crop"], [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+
+        geotagged_hazards.append(
+            GeotaggedHazard(
+                track_id=tid,
+                hazard_type=h_type,
+                raw_class=raw_c,
+                depth_cm=round(d_cm, 1),
+                severity=sev,
+                timestamp_s=float(cap_info["timestamp_s"]),
+                frame_idx=int(cap_info["frame_idx"]),
+                latitude=lat,
+                longitude=lon,
+                snapshot_path=str(snap_file),
+                snapshot_url=f"/artifacts/snapshots/{snap_file.name}",
+                confidence=float(cap_info["confidence"]),
+            )
+        )
+
+    penalty = (crit_cnt * 12.0 + med_cnt * 5.0 + low_cnt * 2.5) / max(0.35, distance_scanned_km * 1.8)
+    road_health_score = round(max(12.0, min(100.0, 100.0 - penalty)), 1)
 
     rig_label = (
         "4-Camera Car Rig (Front + Rear + Left ORVM + Right ORVM)"
@@ -1325,7 +1424,7 @@ def run_stage1_perception(
         clip_name=video_path.name,
         fps=round(effective_fps, 2),
         total_frames=frame_idx,
-        duration_s=round(frame_idx / max(1.0, effective_fps), 2),
+        duration_s=clip_duration_s,
         width=width,
         height=height,
         backend_used=backend_used,
@@ -1345,4 +1444,8 @@ def run_stage1_perception(
         incident_confidence=inc_conf,
         visual_odometry=vo_poses,
         surface_anomalies=anomalies,
+        gps_route=[pt.to_dict() for pt in resolved_gps],
+        geotagged_hazards=geotagged_hazards,
+        road_health_score=road_health_score,
+        distance_scanned_km=round(distance_scanned_km, 3),
     )

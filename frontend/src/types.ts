@@ -45,6 +45,61 @@ export interface VisualOdometryPose {
   steering_deg: number;
 }
 
+export interface GeotaggedHazard {
+  track_id: number;
+  hazard_type: string;
+  raw_class: string;
+  depth_cm: number;
+  severity: "Low" | "Medium" | "Critical" | string;
+  timestamp_s: number;
+  frame_idx: number;
+  latitude: number;
+  longitude: number;
+  snapshot_path: string;
+  snapshot_url: string;
+  confidence: number;
+  clip_index?: number;
+  clip_name?: string;
+  cumulative_timestamp_s?: number;
+}
+
+export interface GpsRoutePoint {
+  t_s: number;
+  lat: number;
+  lon: number;
+  speed_kmh: number;
+}
+
+export interface BatchProject {
+  batch_id: string;
+  project_name: string;
+  status: "queued" | "running" | "completed" | "failed";
+  progress: number;
+  total_clips: number;
+  completed_clips: number;
+  clips: Array<{
+    clip_index: number;
+    clip_name: string;
+    duration_s: number;
+    distance_km: number;
+    annotated_video_url: string | null;
+    raw_video_url: string | null;
+    hazards_count: number;
+  }>;
+  geotagged_hazards: GeotaggedHazard[];
+  gps_route: GpsRoutePoint[];
+  summary: {
+    road_health_score?: number;
+    distance_scanned_km?: number;
+    total_potholes?: number;
+    severe_drops_gt5cm?: number;
+    waterlogging_zones?: number;
+    speed_bumps?: number;
+    road_debris?: number;
+  };
+  error: string | null;
+}
+
 export interface RoadSurfaceAnomaly {
   anomaly_id: string;
   kind: string;
@@ -103,6 +158,10 @@ export interface Stage1Result {
   incident_confidence?: number;
   visual_odometry?: VisualOdometryPose[];
   surface_anomalies?: RoadSurfaceAnomaly[];
+  gps_route?: GpsRoutePoint[];
+  geotagged_hazards?: GeotaggedHazard[];
+  road_health_score?: number;
+  distance_scanned_km?: number;
 }
 
 export interface GaussianSplatPoint {

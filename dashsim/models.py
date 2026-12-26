@@ -100,6 +100,24 @@ class RoadSurfaceAnomaly:
 
 
 @dataclass
+class GeotaggedHazard:
+    """Unique physical road hazard tracked across frames with GPS, depth/severity, and best snapshot."""
+
+    track_id: int
+    hazard_type: str  # "Deep Pothole" | "Moderate Pothole" | "Hydroplaning Puddle" | "Unmarked Speed Bump" | "Road Debris"
+    raw_class: str
+    depth_cm: float
+    severity: str  # "Low" | "Medium" | "Critical"
+    timestamp_s: float
+    frame_idx: int
+    latitude: float
+    longitude: float
+    snapshot_path: str
+    snapshot_url: str
+    confidence: float
+
+
+@dataclass
 class Stage1Result:
     """Complete Stage 1 ingestion & perception output."""
 
@@ -127,6 +145,10 @@ class Stage1Result:
     safety_supervisor_summary: dict[str, Any] = field(default_factory=dict)
     visual_odometry: list[VisualOdometryPose] = field(default_factory=list)
     surface_anomalies: list[RoadSurfaceAnomaly] = field(default_factory=list)
+    gps_route: list[dict[str, float]] = field(default_factory=list)
+    geotagged_hazards: list[GeotaggedHazard] = field(default_factory=list)
+    road_health_score: float = 100.0
+    distance_scanned_km: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

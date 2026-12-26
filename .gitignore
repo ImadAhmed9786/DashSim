@@ -21,3 +21,10 @@ Thumbs.db
 .idea/
 *.lnk
 *.exe
+
+# Commercial Security & Proprietary Secrets / Custom Weights
+.env
+*.key
+*.pem
+models/yolov8_indian_hazards.onnx
+models/*.pt

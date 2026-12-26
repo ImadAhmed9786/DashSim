@@ -15,9 +15,10 @@ import {
   Video,
 } from "lucide-react";
 import { CarlaReplayCanvas } from "./components/CarlaReplayCanvas";
+import { ClientAuditView } from "./components/ClientAuditView";
 import { GaussianSplatViewer } from "./components/GaussianSplatViewer";
 import { Simulator3DWorld } from "./components/Simulator3DWorld";
-import type { ClipPreset, HardwareStatus, PipelineJob, VariationTestOutcome } from "./types";
+import type { BatchProject, ClipPreset, HardwareStatus, PipelineJob, VariationTestOutcome } from "./types";
 
 export function App() {
   const [hw, setHw] = useState<HardwareStatus | null>(null);
@@ -36,6 +37,16 @@ export function App() {
   const [horizonAuto, setHorizonAuto] = useState<boolean>(true);
   const [horizonRatio, setHorizonRatio] = useState<number>(0.43);
   const [camViewMode, setCamViewMode] = useState<"compare" | "quad" | "front" | "rear" | "left" | "right">("compare");
+  const [appMode, setAppMode] = useState<"studio" | "audit">("studio");
+  const [gpsFilePath, setGpsFilePath] = useState<string | null>(null);
+  const [gpsLabel, setGpsLabel] = useState<string | null>(null);
+  const [startLat, setStartLat] = useState<string>("12.9279");
+  const [startLon, setStartLon] = useState<string>("77.6762");
+  const [endLat, setEndLat] = useState<string>("12.9352");
+  const [endLon, setEndLon] = useState<string>("77.6850");
+  const [batch, setBatch] = useState<BatchProject | null>(null);
+  const [authEnabled, setAuthEnabled] = useState<boolean>(false);
+  const [apiKey, setApiKey] = useState<string>(() => localStorage.getItem("dashsim_api_key") || "");
 
   const [numVariations, setNumVariations] = useState<number>(500);
   const [egoSpeedKmh, setEgoSpeedKmh] = useState<number>(48);
@@ -62,14 +73,20 @@ export function App() {
     }
   };
 
+  const authHeaders = (): Record<string, string> => (apiKey ? { "X-API-Key": apiKey } : {});
+
   useEffect(() => {
     fetchHardware();
-    fetch("/api/presets")
+    fetch("/api/auth/status")
+      .then((r) => r.json())
+      .then((d) => setAuthEnabled(!!d.auth_enabled))
+      .catch(() => {});
+    fetch("/api/presets", { headers: authHeaders() })
       .then((r) => r.json())
       .then((d) => setPresets(d.presets || []))
       .catch(() => {});
 
-    fetch("/api/pipeline/latest")
+    fetch("/api/pipeline/latest", { headers: authHeaders() })
       .then((r) => r.json())
       .then((d) => {
         if (d.job) {
@@ -81,12 +98,49 @@ export function App() {
         }
       })
       .catch(() => {});
-  }, []);
+  }, [apiKey]);
+
+  const pollBatch = (batchId: string) => {
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetch(`/api/batch/status/${batchId}`, { headers: authHeaders() });
+        if (!res.ok) return;
+        const data: BatchProject = await res.json();
+        setBatch(data);
+        if (data.status === "completed" || data.status === "failed") {
+          window.clearInterval(timer);
+        }
+      } catch {
+        // retry
+      }
+    }, 600);
+  };
+
+  const handleGpsUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch("/api/upload-gps", { method: "POST", body: fd, headers: authHeaders() });
+    if (res.ok) {
+      const data = await res.json();
+      setGpsFilePath(data.path);
+      setGpsLabel(`${file.name} (${data.points_count} pts, ${data.distance_km} km)`);
+      if (data.start) {
+        setStartLat(String(data.start.lat));
+        setStartLon(String(data.start.lon));
+      }
+      if (data.end) {
+        setEndLat(String(data.end.lat));
+        setEndLon(String(data.end.lon));
+      }
+    }
+  };
 
   const pollJob = (jobId: string) => {
     const timer = window.setInterval(async () => {
       try {
-        const res = await fetch(`/api/pipeline/status/${jobId}`);
+        const res = await fetch(`/api/pipeline/status/${jobId}`, { headers: authHeaders() });
         if (!res.ok) return;
         const data: PipelineJob = await res.json();
         setJob(data);
@@ -108,7 +162,7 @@ export function App() {
     try {
       const fd = new FormData();
       fd.append("file", file);
-      const res = await fetch("/api/upload", { method: "POST", body: fd });
+      const res = await fetch("/api/upload", { method: "POST", body: fd, headers: authHeaders() });
       if (res.ok) {
         const data = await res.json();
         setUploadedClipPath(data.path);
@@ -130,7 +184,7 @@ export function App() {
       if (camFiles.rear) fd.append("rear", camFiles.rear);
       if (camFiles.left_orvm) fd.append("left_orvm", camFiles.left_orvm);
       if (camFiles.right_orvm) fd.append("right_orvm", camFiles.right_orvm);
-      const res = await fetch("/api/upload-surround", { method: "POST", body: fd });
+      const res = await fetch("/api/upload-surround", { method: "POST", body: fd, headers: authHeaders() });
       if (res.ok) {
         const data = await res.json();
         setUploadedClipPath(data.path);
@@ -146,7 +200,7 @@ export function App() {
     setSelectedOutcomeId(null);
     const res = await fetch("/api/pipeline/run", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authHeaders() },
       body: JSON.stringify({
         preset_id: selectedPreset,
         uploaded_clip_path: uploadedClipPath,
@@ -159,6 +213,11 @@ export function App() {
         carla_port: carlaPort,
         scan_full_video: scanFullVideo,
         horizon_ratio: horizonAuto ? "auto" : horizonRatio,
+        gps_file_path: gpsFilePath,
+        start_lat: startLat,
+        start_lon: startLon,
+        end_lat: endLat,
+        end_lon: endLon,
       }),
     });
     if (res.ok) {
@@ -213,6 +272,34 @@ export function App() {
         </div>
 
         <div className="hw-strip">
+          <div style={{ display: "inline-flex", background: "#070b14", border: "1px solid var(--border)", borderRadius: 8, padding: 2 }}>
+            <button
+              className={`pill ${appMode === "studio" ? "ok" : ""}`}
+              style={{ cursor: "pointer", border: "none", fontSize: 11.5 }}
+              onClick={() => setAppMode("studio")}
+            >
+              Engineering Studio
+            </button>
+            <button
+              className={`pill ${appMode === "audit" ? "ok" : ""}`}
+              style={{ cursor: "pointer", border: "none", fontSize: 11.5 }}
+              onClick={() => setAppMode("audit")}
+            >
+              Client Audit View
+            </button>
+          </div>
+          {authEnabled && (
+            <input
+              type="password"
+              value={apiKey}
+              placeholder="API Key"
+              onChange={(e) => {
+                setApiKey(e.target.value);
+                localStorage.setItem("dashsim_api_key", e.target.value);
+              }}
+              style={{ width: 105, background: "#070b14", border: "1px solid var(--border)", color: "var(--text)", borderRadius: 6, padding: "4px 8px", fontSize: 11 }}
+            />
+          )}
           <span className="pill ok">
             <Cpu size={13} />
             {hw ? `${hw.gpu_name} (${hw.gpu_vram_mb} MB)` : "Probing RTX 4050..."}
@@ -338,6 +425,22 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
                 />
                 <span>Scan Full Video (No 11s Crop)</span>
               </label>
+
+              <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                <div className="muted" style={{ marginBottom: 6, fontWeight: 600 }}>
+                  GPS Telemetry (.gpx / .nmea) or Route Bounds
+                </div>
+                <label className="btn" style={{ width: "100%", padding: "5px 8px", fontSize: 11, marginBottom: 6 }}>
+                  <Upload size={13} /> {gpsLabel ? gpsLabel : "Upload .GPX / .NMEA Log"}
+                  <input type="file" accept=".gpx,.nmea,.txt" style={{ display: "none" }} onChange={handleGpsUpload} />
+                </label>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }}>
+                  <input value={startLat} onChange={(e) => setStartLat(e.target.value)} placeholder="Start Lat" style={{ background: "#070b14", border: "1px solid var(--border)", color: "var(--text)", borderRadius: 6, padding: "4px 6px", fontSize: 11 }} />
+                  <input value={startLon} onChange={(e) => setStartLon(e.target.value)} placeholder="Start Lon" style={{ background: "#070b14", border: "1px solid var(--border)", color: "var(--text)", borderRadius: 6, padding: "4px 6px", fontSize: 11 }} />
+                  <input value={endLat} onChange={(e) => setEndLat(e.target.value)} placeholder="End Lat" style={{ background: "#070b14", border: "1px solid var(--border)", color: "var(--text)", borderRadius: 6, padding: "4px 6px", fontSize: 11 }} />
+                  <input value={endLon} onChange={(e) => setEndLon(e.target.value)} placeholder="End Lon" style={{ background: "#070b14", border: "1px solid var(--border)", color: "var(--text)", borderRadius: 6, padding: "4px 6px", fontSize: 11 }} />
+                </div>
+              </div>
             </div>
           </div>
 
@@ -507,6 +610,21 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
 
         {/* Right Main Dashboard Area */}
         <main>
+          {appMode === "audit" ? (
+            <ClientAuditView
+              job={job}
+              batch={batch}
+              apiKey={apiKey}
+              onBatchStarted={(bid) => pollBatch(bid)}
+              gpsFilePath={gpsFilePath}
+              startLat={startLat}
+              startLon={startLon}
+              endLat={endLat}
+              endLon={endLon}
+              egoSpeedKmh={egoSpeedKmh}
+            />
+          ) : (
+            <>
           {/* 4-Stage Stepper */}
           <div className="stage-stepper">
             {[
@@ -1152,6 +1270,8 @@ D:\\CARLA_0.9.15\\CarlaUE4.exe -quality-level=Low -ResX=1920 -ResY=1080 -carla-r
                 )}
               </div>
             </div>
+          )}
+            </>
           )}
         </main>
       </div>
