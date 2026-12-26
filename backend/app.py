@@ -27,6 +27,7 @@ from dashsim.audit_export import export_executive_pdf, export_hazards_csv, expor
 from dashsim.carla_runner import run_stage4_stress_test
 from dashsim.corridor_tracker import CorridorTracker, DEFAULT_CORRIDOR_ID
 from dashsim.gps_telemetry import parse_gps_file
+from dashsim.route_traffic import clear_simulated_jams, compute_route_traffic, simulate_jam_on_segment
 from dashsim.hardware import probe_hardware_status
 from dashsim.perception import run_stage1_perception
 from dashsim.reconstruction import run_stage2_reconstruction
@@ -478,6 +479,48 @@ async def traffic_live(request: Request) -> JSONResponse:
     return JSONResponse(CORRIDOR_TRACKER.get_live_corridor_traffic(corridor_id=corridor_id, window_s=window_s))
 
 
+async def traffic_route(request: Request) -> JSONResponse:
+    origin = request.query_params.get("origin", "Electronic City").strip()
+    destination = request.query_params.get("destination", "Silk Board").strip()
+    if not origin or not destination:
+        return JSONResponse({"error": "Both origin and destination are required"}, status_code=400)
+    try:
+        loop = asyncio.get_running_loop()
+        res = await loop.run_in_executor(None, compute_route_traffic, origin, destination, CORRIDOR_TRACKER)
+        return JSONResponse(res)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except Exception as exc:
+        return JSONResponse({"error": f"Route lookup failed: {exc}"}, status_code=500)
+
+
+async def traffic_simulate_jam(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    segment_id = str(body.get("segment_id") or "")
+    lat = body.get("lat")
+    lon = body.get("lon")
+    if not segment_id or lat is None or lon is None:
+        return JSONResponse({"error": "segment_id, lat, and lon are required"}, status_code=400)
+    entry = simulate_jam_on_segment(
+        segment_id=segment_id,
+        lat=float(lat),
+        lon=float(lon),
+        hazard_type=str(body.get("hazard_type", "Deep Pothole")),
+        depth_cm=float(body.get("depth_cm", -18.2)),
+        speed_kmh=float(body.get("speed_kmh", 6.5)),
+        pcu_density=float(body.get("pcu_density", 18.5)),
+        tracker=CORRIDOR_TRACKER,
+    )
+    return JSONResponse({"status": "jam_injected", "jam": entry})
+
+
+async def traffic_clear_jams(_: Request) -> JSONResponse:
+    return JSONResponse({"cleared": clear_simulated_jams()})
+
+
 async def traffic_corridors(_: Request) -> JSONResponse:
     return JSONResponse({"corridors": CORRIDOR_TRACKER.list_corridors()})
 
@@ -657,6 +700,9 @@ routes = [
     Route("/api/export/pdf", export_pdf, methods=["GET"]),
     Route("/api/traffic/ping", traffic_ping, methods=["POST"]),
     Route("/api/traffic/live", traffic_live, methods=["GET"]),
+    Route("/api/traffic/route", traffic_route, methods=["GET"]),
+    Route("/api/traffic/simulate-jam", traffic_simulate_jam, methods=["POST"]),
+    Route("/api/traffic/clear-jams", traffic_clear_jams, methods=["POST"]),
     Route("/api/traffic/corridors", traffic_corridors, methods=["GET"]),
     Route("/api/traffic/calibrate", traffic_calibrate, methods=["POST"]),
     Route("/mobile-logger", mobile_logger_page, methods=["GET"]),

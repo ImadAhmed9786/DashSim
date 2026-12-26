@@ -130,6 +130,44 @@ export interface TrafficSegmentLive {
   wifi_bssid_count: number;
 }
 
+export interface RouteTrafficSegment {
+  segment_id: string;
+  seq_idx: number;
+  road_name: string;
+  length_m: number;
+  lat: number;
+  lon: number;
+  start_lat: number;
+  start_lon: number;
+  end_lat: number;
+  end_lon: number;
+  live_speed_kmh: number;
+  free_flow_speed_kmh: number;
+  pcu_density: number;
+  active_devices: number;
+  status: "FREE_FLOW" | "MODERATE" | "HEAVY" | "GRIDLOCK";
+  data_source: "DASHSIM_VISION" | "CROWD_CELL_TOWER" | "BASELINE_MODEL";
+  reason: string;
+  hazard: { hazard_type: string; severity: string; depth_cm: number } | null;
+}
+
+export interface RouteTrafficResponse {
+  origin: { query: string; name: string; lat: number; lon: number };
+  destination: { query: string; name: string; lat: number; lon: number };
+  routing_source: string;
+  distance_km: number;
+  total_eta_min: number;
+  free_flow_eta_min: number;
+  delay_min: number;
+  avg_speed_kmh: number;
+  congestion_pct: number;
+  overall_status: "FREE_FLOW" | "MODERATE" | "HEAVY" | "GRIDLOCK";
+  status_counts: Record<string, number>;
+  total_segments: number;
+  polyline: Array<[number, number]>;
+  segments: RouteTrafficSegment[];
+}
+
 export interface LiveTrafficResponse {
   corridor_id: string;
   corridor_name: string;
